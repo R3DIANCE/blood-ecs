@@ -6,7 +6,7 @@ typed stores, and one derive ties them together.
 ```sh
 cells add @r3diance/ecs
 # or
-blood pkg add github:R3DIANCE/blood-ecs@v0.1.0
+blood pkg add github:R3DIANCE/blood-ecs@v0.1.0 --name ecs
 ```
 
 ```blood
@@ -129,13 +129,13 @@ allocate. A test checks that.
 
 | | per entity |
 |---|---|
-| position += velocity, 10,000 entities | @ALIGNED@ ns |
-| the same, 1,000,000 entities | @MALIGNED@ ns |
-| 1,000,000 entities, columns in different orders | @MSHUF@ ns |
-| the same after `align` | @MREAL@ ns |
-| position += velocity for 100 entities in 10,000 | @RARE@ ns per match |
-| look up a component by entity | @GET@ ns |
-| spawn with two components, then despawn | @SPAWN@ ns |
+| position += velocity, 10,000 entities | 1.1 ns |
+| the same, 1,000,000 entities | 1.1 to 1.4 ns |
+| 1,000,000 entities, columns in different orders | 9 to 17 ns |
+| the same after `align` | 1.1 to 1.3 ns |
+| position += velocity for 100 entities in 10,000 | 1.9 ns per match |
+| look up a component by entity | 2.4 ns |
+| spawn with two components, then despawn | 13 ns |
 
 ## Worlds
 

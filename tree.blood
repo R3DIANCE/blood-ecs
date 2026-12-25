@@ -1,0 +1,160 @@
+/// `Tree`: parents and children.
+namespace ecs
+
+/// The links of one entity, as slots plus one; 0 is no link.
+@derive(Copy)
+priv struct Links {
+    priv parent: u32 = 0,
+    priv first: u32 = 0,
+    priv prev: u32 = 0,
+    priv next: u32 = 0,
+}
+
+/// A parent-and-child hierarchy over entities.
+///
+/// Only entities with a parent or a child take space, about 28 bytes each, and there is no list
+/// per parent. When an entity is despawned its children become roots; [[despawn_tree]] takes
+/// them along instead.
+pub struct Tree {
+    priv links: Column<Links>,
+}
+
+/// A hierarchy with no links.
+pub fn Tree.new() -> Tree {
+    Tree { links: Column.new() }
+}
+
+/// The number of entities that have a parent or a child.
+pub fn Tree.len(t: Tree) -> u64 {
+    t.links.len()
+}
+
+/// Makes `child` the first child of `parent`, taking it from the parent it had. Returns `false`
+/// and changes nothing when that would make `child` its own ancestor.
+pub fn Tree.attach(mut t: Tree, child: Entity, parent: Entity) -> bool {
+    let up = parent
+    while !up.is_none() {
+        if up == child { return false }
+        up = t.parent(up)
+    }
+    t.detach(child)
+    let links = t.links.get_or(parent, Links {})
+    let second = links.first
+    links.first = link_to(child)
+    t.links.insert(parent, links)
+    let own = t.links.get_or(child, Links {})
+    own.parent = link_to(parent)
+    own.next = second
+    t.links.insert(child, own)
+    if second != 0 {
+        t.links.values[t.row(second)].prev = link_to(child)
+    }
+    true
+}
+
+/// Takes `child` away from its parent, keeping its own children. Returns whether it had one.
+pub fn Tree.detach(mut t: Tree, child: Entity) -> bool {
+    let own = t.links.get_or(child, Links {})
+    if own.parent == 0 { return false }
+    let parent = t.entity(own.parent)
+    if own.prev != 0 {
+        t.links.values[t.row(own.prev)].next = own.next
+    } else {
+        t.links.values[t.row(own.parent)].first = own.next
+    }
+    if own.next != 0 {
+        t.links.values[t.row(own.next)].prev = own.prev
+    }
+    t.links.insert(child, Links { first: own.first })
+    t.tidy(parent)
+    t.tidy(child)
+    true
+}
+
+/// The parent of `e`, or [[NONE]] for a root.
+pub fn Tree.parent(t: Tree, e: Entity) -> Entity {
+    t.entity(t.links.get_or(e, Links {}).parent)
+}
+
+/// The topmost ancestor of `e`; `e` itself when it has no parent.
+pub fn Tree.root(t: Tree, e: Entity) -> Entity {
+    let at = e
+    let up = t.parent(at)
+    while !up.is_none() {
+        at = up
+        up = t.parent(at)
+    }
+    at
+}
+
+/// Whether `e` has a child.
+pub fn Tree.has_children(t: Tree, e: Entity) -> bool {
+    t.links.get_or(e, Links {}).first != 0
+}
+
+/// Calls `f` with every direct child of `e`, the latest attached first.
+pub fn Tree.children(t: Tree, e: Entity, f: |Entity| -> () fails E) fails E {
+    let at = t.links.get_or(e, Links {}).first
+    while at != 0 {
+        let child = t.entity(at)
+        f(child)?
+        at = t.links.get_or(child, Links {}).next
+    }
+}
+
+/// Calls `f` with everything below `e` and its depth, 1 for a direct child. A parent always
+/// comes before its children, so transforms can be passed down in one walk.
+pub fn Tree.descend(t: Tree, e: Entity, f: |Entity, u64| -> () fails E) fails E {
+    let depth: u64 = 1
+    let at = t.links.get_or(e, Links {}).first
+    while at != 0 {
+        let here = t.entity(at)
+        f(here, depth)?
+        let links = t.links.get_or(here, Links {})
+        if links.first != 0 {
+            depth += 1
+            at = links.first
+            continue
+        }
+        // Climb until there is a sibling to visit, or back to where the walk began.
+        while links.next == 0 && depth > 1 {
+            depth -= 1
+            links = t.links.get_or(t.entity(links.parent), Links {})
+        }
+        at = links.next
+    }
+}
+
+/// Removes `e` from the hierarchy. Its children become roots.
+pub fn Tree.remove(mut t: Tree, e: Entity) {
+    t.detach(e)
+    let first = t.links.get_or(e, Links {}).first
+    while first != 0 {
+        t.detach(t.entity(first))
+        first = t.links.get_or(e, Links {}).first
+    }
+    let _ = t.links.remove(e)
+}
+
+/// The link that names `e`.
+@inline
+priv fn link_to(e: Entity) -> u32 {
+    (e.index() + 1).to_u32()
+}
+
+/// The entity a link names.
+priv fn Tree.entity(t: Tree, link: u32) -> Entity {
+    if link == 0 { return NONE }
+    t.links.owners[t.row(link)]
+}
+
+/// The row of the entity a link names.
+priv fn Tree.row(t: Tree, link: u32) -> u64 {
+    index_get(t.links.index, link.to_u64() - 1) - 1
+}
+
+/// Drops the row of `e` when nothing links to or from it.
+priv fn Tree.tidy(mut t: Tree, e: Entity) {
+    let l = t.links.get_or(e, Links { first: 1 })
+    if l.first == 0 && l.parent == 0 { let _ = t.links.remove(e) }
+}

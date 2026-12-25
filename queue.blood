@@ -1,0 +1,82 @@
+/// Work for later: [[Edits]] to make in a column in one go, and [[Events]] between systems.
+namespace ecs
+
+/// Inserts and removals to make in one column later, all at once.
+///
+/// A [[Query]] loop may change columns directly. Use this when the change must not show until
+/// the loop is over, or when it removes components of entities the loop has yet to visit. The
+/// storage is kept between uses.
+pub struct Edits<T> {
+    priv added: Vec<(Entity, T)>,
+    priv removed: Vec<Entity>,
+}
+
+/// An empty list of edits.
+pub fn Edits.new<T>() -> Edits<T> {
+    Edits<T> { added: [], removed: [] }
+}
+
+/// Plans to give `e` the component `value`.
+pub fn Edits.insert<T>(mut q: Edits<T>, e: Entity, move value: T) {
+    q.added.push((e, move value))
+}
+
+/// Plans to remove the component from `e`.
+pub fn Edits.remove<T>(mut q: Edits<T>, e: Entity) {
+    q.removed.push(e)
+}
+
+/// The number of edits waiting.
+pub fn Edits.len<T>(q: Edits<T>) -> u64 {
+    q.added.len() + q.removed.len()
+}
+
+/// Makes the planned edits, removals first, and empties the list. Entities that died in the
+/// meantime are skipped. Of two inserts for one entity the later wins.
+pub fn Edits.apply<T>(mut q: Edits<T>, mut c: Column<T>, es: Entities) {
+    for i in 0..q.removed.len() { c.remove(q.removed[i]) }
+    q.removed.clear()
+    // Popping, unlike a loop over the moved list, keeps the storage for the next frame.
+    q.added.reverse()
+    while q.added.try_pop() is .Some((e, value)) {
+        if es.is_alive(e) { c.insert(e, move value) }
+    }
+}
+
+/// Messages from one system to others, readable for one frame.
+///
+/// Events sent during a frame can be read after the next [[Events.flip]], by any number of
+/// readers and whatever order the systems run in.
+pub struct Events<T> {
+    priv incoming: Vec<T>,
+    priv current: Vec<T>,
+}
+
+/// A queue with no events.
+pub fn Events.new<T>() -> Events<T> {
+    Events<T> { incoming: [], current: [] }
+}
+
+/// Sends `event`, to be read after the next flip.
+@inline
+pub fn Events.send<T>(mut q: Events<T>, move event: T) {
+    q.incoming.push(move event)
+}
+
+/// Starts a new frame: drops the events that were readable and makes the sent ones readable.
+pub fn Events.flip<T: Storable>(mut q: Events<T>) {
+    q.current.clear()
+    std.mem.swap(mut q.incoming, mut q.current)
+}
+
+/// The events readable this frame, oldest first.
+@inline
+pub fn Events.read<T>(q: Events<T>) -> [T] {
+    q.current.view_of()
+}
+
+/// Drops every event, sent or readable.
+pub fn Events.clear<T>(mut q: Events<T>) {
+    q.incoming.clear()
+    q.current.clear()
+}

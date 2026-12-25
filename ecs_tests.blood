@@ -1,0 +1,532 @@
+/// Tests for every part of `ecs`, including a random run against a simple model.
+namespace ecs
+
+@derive(Copy, Eq, Show)
+priv struct Point {
+    x: i64 = 0,
+    y: i64 = 0,
+}
+
+@derive(World)
+priv struct Game {
+    entities: Entities = Entities.new(),
+    position: Column<Point> = Column.new(),
+    velocity: Column<Point> = Column.new(),
+    health: Column<u32> = Column.new(),
+    name: Column<str> = Column.new(),
+    frozen: Tag = Tag.new(),
+    tree: Tree = Tree.new(),
+    hits: Events<Entity> = Events.new(),
+    edits: Edits<u32> = Edits.new(),
+    score: u64 = 0,
+}
+
+/// Small deterministic random numbers.
+@derive(Copy)
+priv struct Dice {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % sides
+}
+
+/// `n` entities with a position, every second one also with a velocity.
+priv fn crowd(n: u64) -> Game {
+    let g = Game {}
+    for i in 0..n {
+        let e = g.entities.spawn()
+        g.position.insert(e, Point { x: i.to_i64() })
+        if i % 2 == 0 { g.velocity.insert(e, Point { x: 1 }) }
+    }
+    g
+}
+
+test "handles are compact and never reach the next owner of a slot" {
+    assert std.mem.size_of<Entity>() == 8
+    let es = Entities.new()
+    let a = es.spawn()
+    let b = es.spawn()
+    assert es.is_alive(a) && es.is_alive(b) && a != b && es.len() == 2
+    release(mut es, a)
+    release(mut es, a)
+    assert !es.is_alive(a) && es.len() == 1 && es.at(0).is_none()
+    let c = es.spawn()
+    assert c.index() == a.index() && c != a && !es.is_alive(a) && es.is_alive(c)
+    assert es.slots() == 2 && es.at(0) == c && es.at(99).is_none()
+    assert Entity.from_bits(c.to_bits()) == c
+    assert "$c $NONE" == "0v3 none"
+    assert NONE.is_none() && !es.is_alive(NONE) && Entity.from_bits(NONE.to_bits()).is_none()
+}
+
+test "a slot retires when its generations run out" {
+    let es = Entities.new()
+    es.spawn()
+    es.generations[0] = std.u32.MAX
+    let old = es.at(0)
+    release(mut es, old)
+    assert !es.is_alive(old) && es.at(0).is_none() && es.is_empty()
+    assert es.spawn().index() == 1
+}
+
+test "columns insert, replace, take and look up" {
+    let g = crowd(3)
+    let a = g.entities.at(0)
+    let b = g.entities.at(1)
+    let c = g.entities.at(2)
+    assert !g.position.insert(b, Point { x: 7 }) && g.position.len() == 3
+    assert g.position.get_or(b, Point {}).x == 7
+    match g.position.get(c) { .Some(p) => { assert p.x == 2 }, .None => { assert false } }
+    assert g.position.take(a) is .Some(Point { x: 0, y: 0 })
+    assert !g.position.has(a) && !g.position.remove(a) && g.position.get(a) is .None
+    // The last row filled the gap.
+    assert g.position.owners()[0] == c && g.position.values()[0].x == 2
+    assert g.position.modify(c, |mut p| { p.y = 5 }) && g.position.get_or(c, Point {}).y == 5
+    assert !g.position.modify(a, |mut p| { p.y = 5 })
+    assert !g.position.has(NONE)
+    g.name.insert(a, "Ada")
+    g.name.insert(a, "Bo")
+    assert g.name.take(a) is .Some(s) && s == "Bo"
+}
+
+test "a stale handle finds nothing in a column or in despawn" {
+    let g = crowd(1)
+    let old = g.entities.at(0)
+    assert despawn(mut g, old) && !despawn(mut g, old)
+    let new = g.entities.spawn()
+    assert new.index() == old.index()
+    g.position.insert(new, Point { x: 3 })
+    g.frozen.add(new)
+    assert !g.position.has(old) && !despawn(mut g, old)
+    assert g.position.has(new) && g.frozen.has(new)
+}
+
+test "despawn leaves every store and other fields stay" {
+    let g = crowd(2)
+    let a = g.entities.at(0)
+    let b = g.entities.at(1)
+    g.score = 9
+    g.name.insert(a, "Ada")
+    g.frozen.add(a)
+    g.tree.attach(b, a)
+    assert despawn(mut g, a)
+    assert !g.position.has(a) && !g.velocity.has(a) && !g.name.has(a) && !g.frozen.has(a)
+    assert g.tree.parent(b).is_none() && g.tree.len() == 0
+    assert g.entities.len() == 1 && g.position.has(b) && g.score == 9
+}
+
+test "queries visit each match once, from whichever column is smaller" {
+    let g = crowd(100)
+    let q = Query.new()
+    let sum: i64 = 0
+    let n: u64 = 0
+    while q.next2(g.position, g.velocity) {
+        assert g.position.owners()[q.a] == q.entity && g.velocity.owners()[q.b] == q.entity
+        let p = g.position.at(q.a)
+        p.x += g.velocity.at(q.b).x
+        g.position.put(q.a, p)
+        sum += p.x
+        n += 1
+    }
+    assert n == 50 && sum == 2450 + 50
+    // The cursor starts over, and the other column may lead.
+    n = 0
+    while q.next2(g.velocity, g.position) { n += 1 }
+    assert n == 50 && q == Query.new()
+    while q.next(g.position) { n += 1 }
+    assert n == 150
+    while q.next2(g.position, g.health) { n += 1 }
+    assert n == 150
+}
+
+test "wider queries agree with asking entity by entity" (seed: u64) {
+    let d = Dice { state: seed }
+    let g = Game {}
+    let mass: Column<u8> = Column.new()
+    for _ in 0..600 { g.entities.spawn() }
+    // Different orders and densities, so every column gets to lead.
+    let odds: [u64; 4] = [1 + d.roll(4), 1 + d.roll(4), 1 + d.roll(4), 1 + d.roll(4)]
+    for _ in 0..900 {
+        let e = g.entities.at(d.roll(600))
+        if d.roll(odds[0]) == 0 { g.position.insert(e, Point {}) }
+        if d.roll(odds[1]) == 0 { g.velocity.insert(e, Point {}) }
+        if d.roll(odds[2]) == 0 { g.health.insert(e, 1) }
+        if d.roll(odds[3]) == 0 { mass.insert(e, 1) }
+    }
+    let three: u64 = 0
+    let four: u64 = 0
+    g.entities.each(|e| {
+        if g.position.has(e) && g.velocity.has(e) && g.health.has(e) {
+            three += 1
+            if mass.has(e) { four += 1 }
+        }
+    })
+    let seen: Tag = Tag.new()
+    let q = Query.new()
+    while q.next3(g.position, g.velocity, g.health) {
+        assert seen.add(q.entity)
+        assert g.position.owners()[q.a] == q.entity && g.velocity.owners()[q.b] == q.entity
+        assert g.health.owners()[q.c] == q.entity
+    }
+    assert seen.len() == three
+    seen.clear()
+    while q.next4(g.position, g.velocity, g.health, mass) {
+        assert seen.add(q.entity)
+        assert g.position.owners()[q.a] == q.entity && g.velocity.owners()[q.b] == q.entity
+        assert g.health.owners()[q.c] == q.entity && mass.owners()[q.d] == q.entity
+    }
+    assert seen.len() == four
+}
+
+test "a loop may despawn the entity it stands on, and spawn" {
+    let g = crowd(100)
+    let q = Query.new()
+    let visits: u64 = 0
+    while q.next2(g.position, g.velocity) {
+        visits += 1
+        if visits % 3 == 0 { assert despawn(mut g, q.entity) }
+        let e = g.entities.spawn()
+        g.position.insert(e, Point { x: -1 })
+        g.velocity.insert(e, Point {})
+    }
+    assert visits == 50
+    while q.next(g.position) { assert despawn(mut g, q.entity) }
+    assert g.position.is_empty() && g.velocity.is_empty() && g.entities.is_empty()
+}
+
+test "a loop survives losing the rows it had yet to visit" {
+    let g = crowd(40)
+    let q = Query.new()
+    let n: u64 = 0
+    while q.next2(g.position, g.velocity) {
+        n += 1
+        g.velocity.clear()
+    }
+    assert n == 1
+}
+
+test "doomed entities go at the sweep" {
+    let g = crowd(10)
+    let q = Query.new()
+    while q.next2(g.position, g.velocity) {
+        g.entities.doom(q.entity)
+        g.entities.doom(q.entity)
+    }
+    assert g.entities.len() == 10 && g.entities.doomed() == 10
+    assert sweep(mut g) == 5 && g.entities.len() == 5 && g.velocity.is_empty()
+    assert sweep(mut g) == 0
+}
+
+test "tags cost a bit and skip empty words" {
+    let g = crowd(1000)
+    for i in [0u64, 63, 64, 640, 999] { assert g.frozen.add(g.entities.at(i)) }
+    assert !g.frozen.add(g.entities.at(64)) && g.frozen.len() == 5
+    let q = Query.new()
+    let slots: Vec<u64> = []
+    while q.next_tagged(g.frozen, g.entities) { slots.push(q.entity.index()) }
+    assert slots == [999, 640, 64, 63, 0]
+    slots.clear()
+    g.frozen.each(g.entities, |e| { slots.push(e.index()) })
+    assert slots == [0, 63, 64, 640, 999]
+    assert g.frozen.remove(g.entities.at(640)) && !g.frozen.remove(g.entities.at(640))
+    g.frozen.set(g.entities.at(1), true)
+    g.frozen.set(g.entities.at(0), false)
+    assert g.frozen.has(g.entities.at(1)) && !g.frozen.has(g.entities.at(0)) && g.frozen.len() == 4
+    assert World.memory_of(g.frozen).used == 1000 / 8 + 3
+    g.frozen.clear()
+    assert g.frozen.is_empty() && !q.next_tagged(g.frozen, g.entities)
+    let n: u64 = 0
+    while q.next_entity(g.entities) { n += 1 }
+    assert n == 1000
+}
+
+test "changes are seen by tick" {
+    let g = crowd(4)
+    let q = Query.new()
+    assert g.position.changed(0, 0) && g.position.next_tick() == 0
+    g.position.track()
+    let seen = g.position.next_tick()
+    for row in 0..4 { assert g.position.changed(row, 0) && !g.position.changed(row, seen) }
+    let b = g.entities.at(1)
+    g.position.modify(b, |mut p| { p.x = 9 })
+    let c = g.entities.at(2)
+    g.position.insert(c, Point {})
+    // Removing moves a row, and its stamp goes with it.
+    g.position.remove(g.entities.at(0))
+    let changed: Vec<u64> = []
+    while q.next(g.position) {
+        if g.position.changed(q.a, seen) { changed.push(q.entity.index()) }
+    }
+    changed.sort()
+    assert changed == [1, 2]
+    seen = g.position.next_tick()
+    assert !g.position.changed(1, seen)
+    g.position.update(|_, mut p| { p.y = 1 })
+    for row in 0..3 { assert g.position.changed(row, seen) }
+}
+
+test "sorting is stable, keeps lookups right and lines columns up" (seed: u64) {
+    let d = Dice { state: seed }
+    let g = Game {}
+    let n = 2 + d.roll(400)
+    for i in 0..n {
+        let e = g.entities.spawn()
+        g.position.insert(e, Point { x: d.roll(20).to_i64(), y: i.to_i64() })
+        if d.roll(3) != 0 { g.health.insert(e, i.to_u32()) }
+    }
+    if seed % 2 == 0 { g.position.track() }
+    g.position.sort_by(|a, b| a.x < b.x)
+    let ps = g.position.values()
+    for i in 1..n {
+        assert ps[i - 1].x < ps[i].x || (ps[i - 1].x == ps[i].x && ps[i - 1].y < ps[i].y)
+    }
+    g.position.each(|e, p| {
+        assert p.y == e.index().to_i64()
+        assert g.position.get_or(e, Point {}) == p
+    })
+    g.health.align(g.position)
+    let row: u64 = 0
+    g.position.each(|e, _| {
+        assert g.health.get_or(e, 0).to_u64() == (if g.health.has(e) { e.index() } else { 0 })
+        if g.health.has(e) {
+            assert g.health.owners()[row] == e
+            row += 1
+        }
+    })
+    assert row == g.health.len()
+}
+
+test "retain keeps what it is told to" {
+    let g = crowd(10)
+    assert g.position.retain(|_, p| p.x % 3 == 0) == 6
+    assert g.position.len() == 4
+    g.position.each(|e, p| { assert p.x == e.index().to_i64() && p.x % 3 == 0 })
+}
+
+test "trees attach, move, walk and refuse loops" {
+    let g = crowd(7)
+    let e: Vec<Entity> = Vec.from_fn(7, |i| g.entities.at(i))
+    // 0 has 1 and 2; 1 has 3 and 4; 4 has 5.
+    let links: Vec<(u64, u64)> = [(1, 0), (2, 0), (3, 1), (4, 1), (5, 4)]
+    for (child, parent) in links { assert g.tree.attach(e[child], e[parent]) }
+    assert !g.tree.attach(e[0], e[5]) && !g.tree.attach(e[1], e[1])
+    assert g.tree.root(e[5]) == e[0] && g.tree.root(e[6]) == e[6]
+    assert g.tree.has_children(e[4]) && !g.tree.has_children(e[5])
+    let order: Vec<(u64, u64)> = []
+    g.tree.descend(e[0], |x, depth| { order.push((x.index(), depth)) })
+    assert order == [(2, 1), (1, 1), (4, 2), (5, 3), (3, 2)]
+    order.clear()
+    g.tree.descend(e[1], |x, depth| { order.push((x.index(), depth)) })
+    assert order == [(4, 1), (5, 2), (3, 1)]
+    assert g.tree.attach(e[4], e[2]) && g.tree.parent(e[4]) == e[2]
+    let kids: Vec<u64> = []
+    g.tree.children(e[1], |x| { kids.push(x.index()) })
+    assert kids == [3]
+    assert g.tree.detach(e[3]) && !g.tree.detach(e[3]) && !g.tree.has_children(e[1])
+    assert despawn_tree(mut g, e[2]) == 3
+    assert !g.entities.is_alive(e[5]) && g.entities.is_alive(e[1]) && g.tree.parent(e[1]) == e[0]
+    assert despawn_tree(mut g, e[2]) == 0
+}
+
+test "trees match a parent list under random edits" (seed: u64) {
+    let d = Dice { state: seed }
+    let g = crowd(24)
+    let parents: Vec<Entity> = Vec.filled(24, NONE)
+    for _ in 0..400 {
+        let i = d.roll(24)
+        let e = g.entities.at(i)
+        match d.roll(4) {
+            0 => {
+                assert g.tree.detach(e) == !parents[i].is_none()
+                parents[i] = NONE
+            },
+            1 => {
+                g.tree.remove(e)
+                parents[i] = NONE
+                for k in 0..24 { if parents[k] == e { parents[k] = NONE } }
+            },
+            _ => {
+                let to = g.entities.at(d.roll(24))
+                let up = to
+                while !up.is_none() && up != e { up = parents[up.index()] }
+                assert g.tree.attach(e, to) == up.is_none()
+                if up.is_none() { parents[i] = to }
+            },
+        }
+        let linked: u64 = 0
+        for k in 0..24 {
+            let x = g.entities.at(k)
+            assert g.tree.parent(x) == parents[k]
+            let kids: u64 = 0
+            g.tree.children(x, |c| {
+                assert parents[c.index()] == x
+                kids += 1
+            })
+            let expected: u64 = 0
+            for p in parents { if p == x { expected += 1 } }
+            assert kids == expected
+            if kids > 0 || !parents[k].is_none() { linked += 1 }
+        }
+        assert g.tree.len() == linked
+    }
+}
+
+test "edits wait, and skip the dead" {
+    let g = crowd(3)
+    let a = g.entities.at(0)
+    let b = g.entities.at(1)
+    let c = g.entities.at(2)
+    g.health.insert(c, 5)
+    g.edits.insert(a, 1)
+    g.edits.insert(a, 2)
+    g.edits.insert(b, 3)
+    g.edits.remove(c)
+    assert g.edits.len() == 4 && g.health.len() == 1
+    despawn(mut g, b)
+    g.edits.apply(mut g.health, g.entities)
+    assert g.edits.len() == 0 && g.health.len() == 1 && g.health.get_or(a, 0) == 2
+}
+
+test "events last one frame" {
+    let g = crowd(2)
+    g.hits.send(g.entities.at(0))
+    assert g.hits.read().len() == 0
+    g.hits.flip()
+    g.hits.send(g.entities.at(1))
+    assert g.hits.read().len() == 1 && g.hits.read()[0].index() == 0
+    g.hits.flip()
+    assert g.hits.read()[0].index() == 1
+    g.hits.flip()
+    assert g.hits.read().len() == 0
+}
+
+test "clear keeps the memory and compact gives it back" {
+    let g = crowd(1000)
+    let old = g.entities.at(5)
+    clear(mut g)
+    assert g.entities.is_empty() && g.position.is_empty() && !g.entities.is_alive(old)
+    assert memory(g).reserved > 16_000
+    let e = g.entities.spawn()
+    g.position.insert(e, Point { x: 4 })
+    compact(mut g)
+    let m = memory(g)
+    assert m.used < 10_000 && m.reserved - m.used < 500
+    assert g.position.get_or(e, Point {}).x == 4 && !g.position.has(old)
+}
+
+test "a rare component stays small in a big world" {
+    let g = Game {}
+    for _ in 0..100_000 { g.entities.spawn() }
+    g.health.insert(g.entities.at(99_999), 1)
+    compact(mut g)
+    // One index page, its directory, and one row.
+    assert World.memory_of(g.health).reserved < 3300
+    assert World.memory_of(g.entities).reserved == 400_000
+}
+
+test "worlds nest" {
+    let l = Level { inner: crowd(4), extra: Tag.new() }
+    let e = l.inner.entities.at(2)
+    l.extra.add(e)
+    assert despawn(mut l, e) && !l.extra.has(e) && !l.inner.position.has(e)
+}
+
+@derive(World)
+priv struct Level {
+    inner: Game,
+    extra: Tag,
+}
+
+/// The memory of one store.
+priv fn World.memory_of<W: World>(w: W) -> Memory {
+    memory(w)
+}
+
+test "random edits match a simple model" (seed: u64) {
+    let d = Dice { state: seed }
+    let g = Game {}
+    let live: Vec<Entity> = []
+    let dead: Vec<Entity> = []
+    let health: Vec<Option<u32>> = []
+    let frozen: Vec<bool> = []
+    if seed % 2 == 1 { g.health.track() }
+    for step in 0..3000 {
+        let op = d.roll(10)
+        if op < 3 || live.len() == 0 {
+            live.push(g.entities.spawn())
+            health.push(.None)
+            frozen.push(false)
+            continue
+        }
+        let i = d.roll(live.len())
+        let e = live[i]
+        if op < 5 {
+            let v = step.to_u32()
+            assert g.health.insert(e, v) == (health[i] is .None)
+            health[i] = .Some(v)
+        } else if op < 6 {
+            assert g.health.remove(e) == (health[i] is .Some(_))
+            health[i] = .None
+        } else if op < 8 {
+            frozen[i] = d.roll(2) == 0
+            g.frozen.set(e, frozen[i])
+        } else {
+            assert despawn(mut g, e)
+            dead.push(e)
+            live.swap_remove(i)?
+            health.swap_remove(i)?
+            frozen.swap_remove(i)?
+        }
+        if step % 500 == 499 { compact(mut g) }
+        if step % 50 != 0 { continue }
+        let rows: u64 = 0
+        let tags: u64 = 0
+        for k in 0..live.len() {
+            assert g.entities.is_alive(live[k]) && g.frozen.has(live[k]) == frozen[k]
+            if frozen[k] { tags += 1 }
+            match health[k] {
+                .Some(v) => {
+                    assert g.health.get(live[k]) is .Some(x) && x == v
+                    rows += 1
+                },
+                .None => { assert !g.health.has(live[k]) },
+            }
+        }
+        for e in dead { assert !g.entities.is_alive(e) && !g.health.has(e) }
+        assert g.entities.len() == live.len() && g.health.len() == rows && g.frozen.len() == tags
+    }
+}
+
+/// One frame of everything a game does each tick.
+priv fn frame(mut g: Game, mut d: Dice) {
+    let q = Query.new()
+    while q.next2(g.position, g.velocity) {
+        let p = g.position.at(q.a)
+        p.x += g.velocity.at(q.b).x
+        g.position.put(q.a, p)
+        if d.roll(20) == 0 {
+            g.entities.doom(q.entity)
+            g.hits.send(q.entity)
+        }
+    }
+    let gone = sweep(mut g)
+    for _ in 0..gone {
+        let e = g.entities.spawn()
+        g.position.insert(e, Point {})
+        g.velocity.insert(e, Point { x: 1 })
+        g.frozen.set(e, d.roll(2) == 0)
+    }
+    g.hits.flip()
+}
+
+test "a warm world does not allocate" {
+    let g = crowd(2000)
+    let d = Dice { state: 1 }
+    for _ in 0..200 { frame(mut g, mut d) }
+    let before = std.perf.heap_allocs()
+    for _ in 0..200 { frame(mut g, mut d) }
+    assert std.perf.heap_allocs() == before
+    assert g.entities.len() == 2000
+}

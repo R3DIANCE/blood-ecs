@@ -1,0 +1,79 @@
+/// `Tag`: a component with no data, at one bit per entity.
+namespace ecs
+
+/// A yes-or-no component such as "frozen" or "selected".
+///
+/// It costs one bit per slot in the world, and a pass over it skips 64 empty slots at a time.
+/// A tag keeps no generations: when a handle may be out of date, ask [[Entities.is_alive]]
+/// first. Handles from a query are always current.
+pub struct Tag {
+    priv words: Vec<u64>,
+    priv count: u64,
+}
+
+/// A tag no entity has.
+pub fn Tag.new() -> Tag {
+    Tag { words: [], count: 0 }
+}
+
+/// Tags `e`. Returns whether it was untagged before.
+pub fn Tag.add(mut t: Tag, e: Entity) -> bool {
+    assert !e.is_none()
+    let w = e.index() >> 6
+    while t.words.len() <= w { t.words.push(0) }
+    let bit: u64 = 1 << (e.index() & 63)
+    if (t.words[w] & bit) != 0 { return false }
+    t.words[w] = t.words[w] | bit
+    t.count += 1
+    true
+}
+
+/// Untags `e`. Returns whether it was tagged.
+pub fn Tag.remove(mut t: Tag, e: Entity) -> bool {
+    if !t.has(e) { return false }
+    let w = e.index() >> 6
+    t.words[w] = t.words[w] ^ (1 << (e.index() & 63))
+    t.count -= 1
+    true
+}
+
+/// Tags `e` when `on`, and untags it otherwise.
+pub fn Tag.set(mut t: Tag, e: Entity, on: bool) {
+    let _ = if on { t.add(e) } else { t.remove(e) }
+}
+
+/// Whether `e` is tagged.
+@inline
+pub fn Tag.has(t: Tag, e: Entity) -> bool {
+    let w = e.index() >> 6
+    w < t.words.len() && ((t.words[w] >> (e.index() & 63)) & 1) == 1
+}
+
+/// The number of tagged entities.
+@inline
+pub fn Tag.len(t: Tag) -> u64 {
+    t.count
+}
+
+/// Whether nothing is tagged.
+@inline
+pub fn Tag.is_empty(t: Tag) -> bool {
+    t.count == 0
+}
+
+/// Untags everything, keeping the storage.
+pub fn Tag.clear(mut t: Tag) {
+    for word in mut t.words { word = 0 }
+    t.count = 0
+}
+
+/// Calls `f` with every tagged entity, in slot order. `es` supplies the full handles.
+pub fn Tag.each(t: Tag, es: Entities, f: |Entity| -> () fails E) fails E {
+    for w in 0..t.words.len() {
+        let bits = t.words[w]
+        while bits != 0 {
+            f(es.at((w << 6) + bits.trailing_zeros()))?
+            bits = bits & (bits - 1)
+        }
+    }
+}

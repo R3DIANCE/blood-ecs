@@ -1,0 +1,393 @@
+/// `Column<T>`: one component type, stored densely for every entity that has it.
+namespace ecs
+
+/// Slots per page of the slot-to-row index.
+priv const PAGE_BITS: u64 = 8
+priv const PAGE_SIZE: u64 = 256
+priv const PAGE_MASK: u64 = 255
+
+/// A paged map from slot number to row number. Pages live in one flat buffer and exist only
+/// for the parts of the slot range in use, so a rare component stays small in a huge world.
+priv struct Index {
+    /// Page number plus one for each run of `PAGE_SIZE` slots; 0 where there is no page.
+    priv directory: Vec<u32>,
+    /// Row number plus one for each slot of each page; 0 where the slot has no row.
+    priv pages: Vec<u32>,
+}
+
+priv fn Index.new() -> Index {
+    Index { directory: [], pages: [] }
+}
+
+/// The row of `slot` plus one, or 0.
+@inline
+priv fn index_get(ix: Index, slot: u64) -> u64 {
+    let d = slot >> PAGE_BITS
+    if d >= ix.directory.len() { return 0 }
+    let page = ix.directory[d].to_u64()
+    if page == 0 { return 0 }
+    ix.pages[((page - 1) << PAGE_BITS) | (slot & PAGE_MASK)].to_u64()
+}
+
+/// Points `slot` at `row_plus_one`, adding its page when it is the first slot there.
+@inline
+priv fn Index.set(mut ix: Index, slot: u64, row_plus_one: u64) {
+    let d = slot >> PAGE_BITS
+    if d >= ix.directory.len() || ix.directory[d] == 0 { ix.add_page(d) }
+    let page = ix.directory[d].to_u64()
+    ix.pages[((page - 1) << PAGE_BITS) | (slot & PAGE_MASK)] = row_plus_one.to_u32()
+}
+
+@cold
+priv fn Index.add_page(mut ix: Index, d: u64) {
+    // Pushing doubles the storage as it grows; `reserve` would grow it by the exact amount.
+    while ix.directory.len() <= d { ix.directory.push(0) }
+    let count = ix.pages.len() >> PAGE_BITS
+    for _ in 0..PAGE_SIZE { ix.pages.push(0) }
+    ix.directory[d] = (count + 1).to_u32()
+}
+
+priv fn Index.clear(mut ix: Index) {
+    ix.directory.clear()
+    ix.pages.clear()
+}
+
+/// All components of type `T`, packed side by side.
+///
+/// Adding, removing and looking up take constant time. Values sit next to each other in memory
+/// in row order, so a pass over them reads straight through. Removing moves the last row into
+/// the gap. Each row costs the size of `T` plus 8 bytes for its entity and about 4 for the index.
+pub struct Column<T> {
+    priv index: Index,
+    priv owners: Vec<Entity>,
+    priv values: Vec<T>,
+    /// The tick each row last changed in. Empty until [[Column.track]].
+    priv stamps: Vec<u32>,
+    /// The current tick, or 0 while changes are not tracked.
+    priv tick: u32,
+}
+
+/// A column with no rows. Nothing is allocated until the first insert.
+pub fn Column.new<T>() -> Column<T> {
+    Column<T> { index: Index.new(), owners: [], values: [], stamps: [], tick: 0 }
+}
+
+/// A column with room for `n` rows.
+pub fn Column.with_capacity<T>(n: u64) -> Column<T> {
+    let c = Column.new<T>()
+    c.owners = Vec.with_capacity(n)
+    c.values = Vec.with_capacity(n)
+    c
+}
+
+/// The number of entities with this component.
+@inline
+pub fn Column.len<T>(c: Column<T>) -> u64 {
+    c.owners.len()
+}
+
+/// Whether no entity has this component.
+@inline
+pub fn Column.is_empty<T>(c: Column<T>) -> bool {
+    c.owners.len() == 0
+}
+
+/// The row of `e` plus one, or 0 when `e` has none. A handle from an older generation has none.
+@inline
+priv fn row_of<T>(c: Column<T>, e: Entity) -> u64 {
+    let at = index_get(c.index, e.index())
+    if at != 0 && c.owners[at - 1] == e { at } else { 0 }
+}
+
+/// Whether `e` has this component.
+@inline
+pub fn Column.has<T>(c: Column<T>, e: Entity) -> bool {
+    row_of(c, e) != 0
+}
+
+/// The component of `e`, borrowed in place, or `.None`.
+@inline
+pub fn Column.get<T>(c: Column<T>, e: Entity) -> Option<view T> {
+    let at = row_of(c, e)
+    if at == 0 { return .None }
+    c.values.get_view(at - 1)
+}
+
+/// A copy of the component of `e`, or `fallback` when it has none.
+@inline
+pub fn Column.get_or<T: Copy>(c: Column<T>, e: Entity, fallback: T) -> T {
+    let at = row_of(c, e)
+    if at == 0 { fallback } else { c.values[at - 1] }
+}
+
+/// A copy of the value in `row`, a row number from a [[Query]]. Change it and give it back with
+/// [[Column.put]].
+@inline
+pub fn Column.at<T: Copy>(c: Column<T>, row: u64) -> T {
+    c.values[row]
+}
+
+/// The value in `row`, a row number from a [[Query]], borrowed in place. For components that
+/// own memory, such as a name.
+@inline
+pub fn Column.view_at<T>(c: Column<T>, row: u64) -> view T {
+    c.values[row]
+}
+
+/// Stores `value` in `row`, a row number from a [[Query]].
+@inline
+pub fn Column.put<T>(mut c: Column<T>, row: u64, move value: T) {
+    c.stamp(row)
+    c.values[row] = move value
+}
+
+/// Gives `e` the component `value`, replacing the one it has. Returns whether `e` is new to
+/// the column. `e` must be alive: the column cannot tell.
+pub fn Column.insert<T>(mut c: Column<T>, e: Entity, move value: T) -> bool {
+    assert !e.is_none()
+    let at = index_get(c.index, e.index())
+    if at != 0 {
+        let fresh = c.owners[at - 1] != e
+        c.owners[at - 1] = e
+        c.values[at - 1] = move value
+        c.stamp(at - 1)
+        return fresh
+    }
+    c.owners.push(e)
+    c.values.push(move value)
+    if c.tick != 0 { c.stamps.push(c.tick) }
+    c.index.set(e.index(), c.owners.len())
+    true
+}
+
+/// Changes the component of `e` in place. Returns `false`, without calling `f`, when it has none.
+pub fn Column.modify<T: Storable>(mut c: Column<T>, e: Entity, f: |mut T| -> () fails E) -> bool fails E {
+    let at = row_of(c, e)
+    if at != 0 {
+        let row = at - 1
+        if c.tick != 0 { c.stamps[row] = c.tick }
+        f(mut c.values[row])?
+    }
+    at != 0
+}
+
+/// Removes and returns the component of `e`. The last row moves into its place.
+pub fn Column.take<T>(mut c: Column<T>, e: Entity) -> Option<T> {
+    let at = row_of(c, e)
+    if at == 0 { return .None }
+    let row = at - 1
+    let last = c.owners.len() - 1
+    c.index.set(e.index(), 0)
+    if row != last {
+        let moved = c.owners[last]
+        c.owners[row] = moved
+        c.index.set(moved.index(), at)
+        c.values.swap(row, last)
+        if c.tick != 0 { c.stamps[row] = c.stamps[last] }
+    }
+    c.owners.truncate(last)
+    c.stamps.truncate(last)
+    c.values.try_pop()
+}
+
+/// Removes the component of `e`. Returns whether it had one.
+@inline
+pub fn Column.remove<T>(mut c: Column<T>, e: Entity) -> bool {
+    match c.take(e) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Every value, in row order: `values()[i]` belongs to `owners()[i]`.
+@inline
+pub fn Column.values<T>(c: Column<T>) -> [T] {
+    c.values.view_of()
+}
+
+/// The entity of every row, in row order.
+@inline
+pub fn Column.owners<T>(c: Column<T>) -> [Entity] {
+    c.owners.view_of()
+}
+
+/// Calls `f` with every entity and its value, in row order.
+pub fn Column.each<T>(c: Column<T>, f: |Entity, T| -> () fails E) fails E {
+    for i in 0..c.owners.len() { f(c.owners[i], c.values[i])? }
+}
+
+/// Like [[Column.each]], with the value open for changes.
+pub fn Column.update<T: Storable>(mut c: Column<T>, f: |Entity, mut T| -> () fails E) fails E {
+    c.stamp_all()
+    for i in 0..c.owners.len() { f(c.owners[i], mut c.values[i])? }
+}
+
+/// Removes every row `keep` returns `false` for. Returns how many went.
+pub fn Column.retain<T>(mut c: Column<T>, keep: |Entity, T| -> bool fails E) -> u64 fails E {
+    let before = c.owners.len()
+    let i = before
+    while i > 0 {
+        i -= 1
+        let e = c.owners[i]
+        if !keep(e, c.values[i])? { c.remove(e) }
+    }
+    before - c.owners.len()
+}
+
+/// Sorts the rows so that `before(a, b)` holds for neighbours, for example back to front for
+/// drawing. Equal rows keep their order. Nearly sorted columns, the usual case from one frame to
+/// the next, take close to linear time.
+pub fn Column.sort_by<T>(mut c: Column<T>, before: |T, T| -> bool) {
+    let n = c.owners.len()
+    // Insertion sort is linear on nearly sorted rows. Give up on it once it has moved too much.
+    let budget = n * 8
+    let i: u64 = 1
+    while i < n && budget > 0 {
+        let j = i
+        while j > 0 && budget > 0 && before(c.values[j], c.values[j - 1]) {
+            c.swap_rows(j, j - 1)
+            j -= 1
+            budget -= 1
+        }
+        i += 1
+    }
+    if i < n || budget == 0 { c.merge_sort(before) }
+    c.reindex()
+}
+
+/// Bottom-up merge sort of row numbers, then one pass that moves every row once.
+priv fn Column.merge_sort<T>(mut c: Column<T>, before: |T, T| -> bool) {
+    let n = c.owners.len()
+    let order: Vec<u32> = Vec.from_fn(n, |i| i.to_u32())
+    let other: Vec<u32> = Vec.filled(n, 0)
+    let width: u64 = 1
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = std.num.min(lo + width, n)
+            let hi = std.num.min(lo + width * 2, n)
+            let a = lo
+            let b = mid
+            for k in lo..hi {
+                let right = a >= mid || (b < hi && before(c.values[order[b].to_u64()], c.values[order[a].to_u64()]))
+                if right {
+                    other[k] = order[b]
+                    b += 1
+                } else {
+                    other[k] = order[a]
+                    a += 1
+                }
+            }
+            lo = hi
+        }
+        std.mem.swap(mut order, mut other)
+        width *= 2
+    }
+    c.permute(mut order)
+}
+
+/// Rearranges the rows so row `i` is what row `order[i]` was. Uses `order` as scratch.
+priv fn Column.permute<T>(mut c: Column<T>, mut order: Vec<u32>) {
+    for start in 0..order.len() {
+        let at = start
+        while order[at].to_u64() != start {
+            let from = order[at].to_u64()
+            c.swap_rows(at, from)
+            order[at] = at.to_u32()
+            at = from
+        }
+        order[at] = at.to_u32()
+    }
+}
+
+/// Orders the rows of `c` the way `lead` orders the entities they share, followed by the rest.
+/// Joins of the two then walk both side by side.
+pub fn Column.align<T, U>(mut c: Column<T>, lead: Column<U>) {
+    let next: u64 = 0
+    for i in 0..lead.owners.len() {
+        let at = row_of(c, lead.owners[i])
+        if at == 0 { continue }
+        if at - 1 != next {
+            c.swap_rows(at - 1, next)
+            c.index.set(c.owners[at - 1].index(), at)
+            c.index.set(c.owners[next].index(), next + 1)
+        }
+        next += 1
+    }
+}
+
+@inline
+priv fn Column.swap_rows<T>(mut c: Column<T>, i: u64, j: u64) {
+    c.owners.swap(i, j)
+    c.values.swap(i, j)
+    if c.tick != 0 { c.stamps.swap(i, j) }
+}
+
+/// Points the index at the rows as they stand.
+priv fn Column.reindex<T>(mut c: Column<T>) {
+    for i in 0..c.owners.len() { c.index.set(c.owners[i].index(), i + 1) }
+}
+
+/// Starts recording which rows change, for 4 bytes a row. Rows already there count as changed.
+pub fn Column.track<T>(mut c: Column<T>) {
+    if c.tick != 0 { return }
+    c.tick = 1
+    c.stamps = Vec.filled(c.owners.len(), 1)
+}
+
+/// Ends the current tick and returns its number. Pass that number to [[Column.changed]] later
+/// to see only what changed after this call. 0 while the column is not tracked.
+pub fn Column.next_tick<T>(mut c: Column<T>) -> u32 {
+    let done = c.tick
+    if done != 0 { c.tick = done + 1 }
+    done
+}
+
+/// Whether `row` was inserted or changed after tick `since`; every row was after tick 0.
+/// `put`, `modify`, `insert` and `update` count as changes. An untracked column cannot tell and
+/// always answers `true`.
+@inline
+pub fn Column.changed<T>(c: Column<T>, row: u64, since: u32) -> bool {
+    c.tick == 0 || c.stamps[row] > since
+}
+
+@inline
+priv fn Column.stamp<T>(mut c: Column<T>, row: u64) {
+    if c.tick != 0 { c.stamps[row] = c.tick }
+}
+
+@inline
+priv fn Column.stamp_all<T>(mut c: Column<T>) {
+    if c.tick != 0 {
+        let tick = c.tick
+        for stamp in mut c.stamps { stamp = tick }
+    }
+}
+
+/// Removes every row and keeps the storage.
+pub fn Column.clear<T>(mut c: Column<T>) {
+    c.index.clear()
+    c.owners.clear()
+    c.values.clear()
+    c.stamps.clear()
+}
+
+/// Gives back unused storage and drops index pages that no longer have a row.
+pub fn Column.compact<T>(mut c: Column<T>) {
+    fit(mut c.owners)
+    fit(mut c.values)
+    fit(mut c.stamps)
+    c.index = Index.new()
+    c.reindex()
+    fit(mut c.index.directory)
+    fit(mut c.index.pages)
+}
+
+/// Moves `v` into storage of exactly its length when it has room to spare.
+priv fn fit<T>(mut v: Vec<T>) {
+    if v.cap() == v.len() { return }
+    let snug: Vec<T> = Vec.with_capacity(v.len())
+    while v.try_pop() is .Some(x) { snug.push(move x) }
+    snug.reverse()
+    v = move snug
+}

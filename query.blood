@@ -1,0 +1,241 @@
+/// `Query`: visit the entities that have several components at once.
+namespace ecs
+
+/// `Query.left` before the first step.
+priv const UNSTARTED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A cursor over the entities that have every component you name.
+///
+///     let q = ecs.Query.new()
+///     while q.next2(game.position, game.velocity) {
+///         let p = game.position.at(q.a)
+///         p.x += game.velocity.at(q.b).x
+///         game.position.put(q.a, p)
+///     }
+///
+/// `entity` is the entity the cursor stands on, and `a`, `b`, `c` and `d` are its rows in the
+/// first to fourth column.
+///
+/// The cursor walks the smallest column and looks the others up, so its cost follows the rarest
+/// component. Each lookup first tries the row next to the last hit: columns filled in the same
+/// order, or lined up with [[Column.align]], are read side by side without touching an index.
+///
+/// Nothing stays borrowed between steps, so the body may use the whole world. It may spawn, and
+/// it may remove components from or despawn `entity` itself; entities added on the way are not
+/// visited. To despawn other entities, mark them with [[Entities.doom]].
+///
+/// A cursor that has reached the end starts over on its next step.
+@derive(Copy, Eq, Show)
+pub struct Query {
+    /// The entity this step stands on.
+    pub entity: Entity,
+    /// Its row in the first column.
+    pub a: u64,
+    /// Its row in the second column.
+    pub b: u64,
+    /// Its row in the third column.
+    pub c: u64,
+    /// Its row in the fourth column.
+    pub d: u64,
+    /// Rows of the leading column still to visit.
+    priv left: u64,
+    /// Which column leads.
+    priv lead: u32,
+}
+
+/// A cursor at the start.
+@inline(always)
+pub fn Query.new() -> Query {
+    Query { entity: NONE, a: 0, b: 0, c: 0, d: 0, left: UNSTARTED, lead: 0 }
+}
+
+/// Goes back to the start, for reuse after leaving a loop early.
+pub fn Query.rewind(mut q: Query) {
+    q = Query.new()
+}
+
+/// Steps to the next living entity of `es`, from the highest slot down.
+@inline(always)
+pub fn Query.next_entity(mut q: Query, es: Entities) -> bool {
+    if q.left > es.slots() { q.left = es.slots() }
+    while q.left > 0 {
+        q.left -= 1
+        let e = es.at(q.left)
+        if e.is_none() { continue }
+        q.entity = e
+        return true
+    }
+    q = Query.new()
+    false
+}
+
+/// Steps to the next entity tagged with `t`, skipping 64 untagged slots at a time.
+@inline(always)
+pub fn Query.next_tagged(mut q: Query, t: Tag, es: Entities) -> bool {
+    if q.left > t.words.len() * 64 { q.left = t.words.len() * 64 }
+    while q.left > 0 {
+        let w = (q.left - 1) >> 6
+        // The bits of this word below the last visited slot.
+        let bits = t.words[w] << ((64 - (q.left & 63)) & 63)
+        if bits == 0 {
+            q.left = w << 6
+            continue
+        }
+        q.left -= bits.leading_zeros() + 1
+        q.entity = es.at(q.left)
+        if q.entity.is_none() { continue }
+        return true
+    }
+    q = Query.new()
+    false
+}
+
+/// Steps to the next entity of `a`.
+@inline(always)
+pub fn Query.next<A>(mut q: Query, a: Column<A>) -> bool {
+    if q.left > a.owners.len() { q.left = a.owners.len() }
+    if q.left == 0 {
+        q = Query.new()
+        return false
+    }
+    q.left -= 1
+    q.a = q.left
+    q.entity = a.owners[q.left]
+    true
+}
+
+/// Steps to the next entity that has both components.
+@inline(always)
+pub fn Query.next2<A, B>(mut q: Query, a: Column<A>, b: Column<B>) -> bool {
+    if q.left == UNSTARTED {
+        q.a = a.owners.len()
+        q.b = b.owners.len()
+        q.lead = if q.a <= q.b { 0 } else { 1 }
+        q.left = std.num.min(q.a, q.b)
+    }
+    while q.left > 0 {
+        q.left -= 1
+        if q.lead == 0 {
+            let e = lead_at(a, mut q.left, mut q.a)
+            let y = row_near(b, e, q.b)
+            if y == 0 { continue }
+            q.a = q.left
+            q.b = y - 1
+            q.entity = e
+        } else {
+            let e = lead_at(b, mut q.left, mut q.b)
+            let x = row_near(a, e, q.a)
+            if x == 0 { continue }
+            q.a = x - 1
+            q.b = q.left
+            q.entity = e
+        }
+        return true
+    }
+    q = Query.new()
+    false
+}
+
+/// Steps to the next entity that has all three components.
+@inline(always)
+pub fn Query.next3<A, B, C>(mut q: Query, a: Column<A>, b: Column<B>, c: Column<C>) -> bool {
+    if q.left == UNSTARTED {
+        q.a = a.owners.len()
+        q.b = b.owners.len()
+        q.c = c.owners.len()
+        q.left = std.num.min(q.a, std.num.min(q.b, q.c))
+        q.lead = if q.left == q.a { 0 } else if q.left == q.b { 1 } else { 2 }
+    }
+    while q.left > 0 {
+        q.left -= 1
+        let e = if q.lead == 0 {
+            lead_at(a, mut q.left, mut q.a)
+        } else if q.lead == 1 {
+            lead_at(b, mut q.left, mut q.b)
+        } else {
+            lead_at(c, mut q.left, mut q.c)
+        }
+        let x = row_near(a, e, q.a)
+        if x == 0 { continue }
+        let y = row_near(b, e, q.b)
+        if y == 0 { continue }
+        let z = row_near(c, e, q.c)
+        if z == 0 { continue }
+        q.a = x - 1
+        q.b = y - 1
+        q.c = z - 1
+        q.entity = e
+        return true
+    }
+    q = Query.new()
+    false
+}
+
+/// Steps to the next entity that has all four components.
+@inline(always)
+pub fn Query.next4<A, B, C, D>(
+    mut q: Query,
+    a: Column<A>,
+    b: Column<B>,
+    c: Column<C>,
+    d: Column<D>,
+) -> bool {
+    if q.left == UNSTARTED {
+        q.a = a.owners.len()
+        q.b = b.owners.len()
+        q.c = c.owners.len()
+        q.d = d.owners.len()
+        q.left = std.num.min(std.num.min(q.a, q.b), std.num.min(q.c, q.d))
+        q.lead = if q.left == q.a { 0 } else if q.left == q.b { 1 } else if q.left == q.c { 2 } else { 3 }
+    }
+    while q.left > 0 {
+        q.left -= 1
+        let e = if q.lead == 0 {
+            lead_at(a, mut q.left, mut q.a)
+        } else if q.lead == 1 {
+            lead_at(b, mut q.left, mut q.b)
+        } else if q.lead == 2 {
+            lead_at(c, mut q.left, mut q.c)
+        } else {
+            lead_at(d, mut q.left, mut q.d)
+        }
+        let x = row_near(a, e, q.a)
+        if x == 0 { continue }
+        let y = row_near(b, e, q.b)
+        if y == 0 { continue }
+        let z = row_near(c, e, q.c)
+        if z == 0 { continue }
+        let w = row_near(d, e, q.d)
+        if w == 0 { continue }
+        q.a = x - 1
+        q.b = y - 1
+        q.c = z - 1
+        q.d = w - 1
+        q.entity = e
+        return true
+    }
+    q = Query.new()
+    false
+}
+
+/// The entity in row `row` of the leading column, with `near` set so its own lookup hits. When
+/// the body removed so much that the row is gone, moves down to the last one there is.
+@inline(always)
+priv fn lead_at<T>(c: Column<T>, mut row: u64, mut near: u64) -> Entity {
+    if row >= c.owners.len() {
+        if c.owners.len() == 0 {
+            row = 0
+            return NONE
+        }
+        row = c.owners.len() - 1
+    }
+    near = row + 1
+    c.owners[row]
+}
+
+/// The row of `e` plus one, or 0, trying the row below the last hit `last` first.
+@inline(always)
+priv fn row_near<T>(c: Column<T>, e: Entity, last: u64) -> u64 {
+    if last > 0 && last <= c.owners.len() && c.owners[last - 1] == e { return last }
+    row_of(c, e)
+}

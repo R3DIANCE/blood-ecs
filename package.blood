@@ -1,0 +1,9 @@
+/// Entity component system: your world is a plain struct of typed stores, with sparse-set
+/// columns, one-bit tags, smart joins, hierarchy, events, change tracking and deferred
+/// despawns. Compact, free of host access and allocation-free once warm.
+Package {
+    name: "ecs"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    caps: []
+}

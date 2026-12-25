@@ -1,0 +1,170 @@
+/// Entities: 8-byte handles and the allocator that hands them out.
+namespace ecs
+
+/// A handle to one thing in a world: a slot number and the generation of that slot.
+///
+/// Handles are plain values: copy them, store them in components, compare them. When an entity
+/// is despawned its slot gets a new generation, so an old handle never reaches the slot's next
+/// owner.
+@derive(Copy, Eq, Hash)
+pub struct Entity {
+    /// Generation in the high half, slot in the low half: one load and one comparison.
+    priv bits: u64,
+}
+
+/// The handle that never names a living entity. Use it as "no target" without an `Option`.
+pub const NONE: Entity = Entity { bits: 0xFFFF_FFFF }
+
+/// The most slots a world can hold. Slot numbers and row numbers both fit in 32 bits.
+pub const MAX_ENTITIES: u64 = 0xFFFF_FFFE
+
+@inline
+priv fn entity(slot: u64, generation: u32) -> Entity {
+    Entity { bits: (generation.to_u64() << 32) | slot }
+}
+
+@inline
+priv fn generation_of(e: Entity) -> u32 {
+    (e.bits >> 32).to_u32()
+}
+
+/// The slot number of `e`. Slots are small and dense, which makes them good array indices.
+@inline
+pub fn Entity.index(e: Entity) -> u64 {
+    e.bits & 0xFFFF_FFFF
+}
+
+/// Whether `e` is [[NONE]].
+@inline
+pub fn Entity.is_none(e: Entity) -> bool {
+    e.bits == NONE.bits
+}
+
+/// `e` packed into one integer, for saving or sending. [[Entity.from_bits]] reverses it.
+@inline
+pub fn Entity.to_bits(e: Entity) -> u64 {
+    e.bits
+}
+
+/// The handle that [[Entity.to_bits]] packed.
+@inline
+pub fn Entity.from_bits(bits: u64) -> Entity {
+    Entity { bits }
+}
+
+impl Show for Entity {
+    /// `3v1` is slot 3 in generation 1; `none` is [[NONE]].
+    fn show(e: Self, mut s: str) {
+        if e.is_none() {
+            s.push("none")
+            return
+        }
+        s.push_u64(e.index())
+        s.push("v")
+        s.push_u64(generation_of(e).to_u64())
+    }
+}
+
+/// The entity allocator. Every world has one, as the field that owns its entities.
+///
+/// A slot costs 4 bytes, plus 4 bytes while it waits for reuse. Bit 0 of a slot's generation
+/// says whether it is in use, so a liveness check is one load and one comparison.
+pub struct Entities {
+    priv generations: Vec<u32>,
+    priv free: Vec<u32>,
+    priv doomed: Vec<Entity>,
+    priv alive: u64,
+}
+
+/// An allocator with no entities. Nothing is allocated until the first spawn.
+pub fn Entities.new() -> Entities {
+    Entities { generations: [], free: [], doomed: [], alive: 0 }
+}
+
+/// An allocator with room for `n` entities, so the first `n` spawns do not allocate.
+pub fn Entities.with_capacity(n: u64) -> Entities {
+    Entities { generations: Vec.with_capacity(n), free: [], doomed: [], alive: 0 }
+}
+
+/// Creates an entity. It has no components yet.
+pub fn Entities.spawn(mut es: Entities) -> Entity {
+    es.alive += 1
+    match es.free.try_pop() {
+        .Some(slot) => {
+            let generation = es.generations[slot.to_u64()] + 1
+            es.generations[slot.to_u64()] = generation
+            entity(slot.to_u64(), generation)
+        },
+        .None => {
+            let n = es.generations.len()
+            assert n < MAX_ENTITIES
+            es.generations.push(1)
+            entity(n, 1)
+        },
+    }
+}
+
+/// Whether `e` has been spawned and not despawned since.
+@inline
+pub fn Entities.is_alive(es: Entities, e: Entity) -> bool {
+    let generation = generation_of(e)
+    let slot = e.index()
+    slot < es.generations.len() && es.generations[slot] == generation && (generation & 1) == 1
+}
+
+/// The number of living entities.
+@inline
+pub fn Entities.len(es: Entities) -> u64 {
+    es.alive
+}
+
+/// Whether no entity is alive.
+@inline
+pub fn Entities.is_empty(es: Entities) -> bool {
+    es.alive == 0
+}
+
+/// The number of slots ever used at once: every live [[Entity.index]] is below it.
+@inline
+pub fn Entities.slots(es: Entities) -> u64 {
+    es.generations.len()
+}
+
+/// The living entity in `slot`, or [[NONE]] when the slot is empty.
+@inline
+pub fn Entities.at(es: Entities, slot: u64) -> Entity {
+    if slot >= es.generations.len() { return NONE }
+    let generation = es.generations[slot]
+    if (generation & 1) == 1 { entity(slot, generation) } else { NONE }
+}
+
+/// Calls `f` with every living entity, in slot order.
+pub fn Entities.each(es: Entities, f: |Entity| -> () fails E) fails E {
+    for slot in 0..es.generations.len() {
+        let e = es.at(slot)
+        if !e.is_none() { f(e)? }
+    }
+}
+
+/// Marks `e` to be despawned by the next [[sweep]]. Safe in the middle of a query, where a
+/// despawn could move rows the query has yet to visit. Marking an entity twice is harmless.
+pub fn Entities.doom(mut es: Entities, e: Entity) {
+    es.doomed.push(e)
+}
+
+/// The number of handles waiting for the next [[sweep]].
+@inline
+pub fn Entities.doomed(es: Entities) -> u64 {
+    es.doomed.len()
+}
+
+/// Gives the slot of `e` back. A slot whose generations have run out is retired instead, so a
+/// handle is never reused.
+priv fn release(mut es: Entities, e: Entity) {
+    if !es.is_alive(e) { return }
+    es.alive -= 1
+    let generation = generation_of(e)
+    let last = generation == std.u32.MAX
+    es.generations[e.index()] = if last { 0 } else { generation + 1 }
+    if !last { es.free.push(e.index().to_u32()) }
+}

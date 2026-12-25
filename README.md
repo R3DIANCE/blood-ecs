@@ -4,7 +4,7 @@ An entity component system for [Blood](https://blood-lang.org/). Your world is a
 typed stores, and one derive ties them together.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-ecs@v0.1.1 --name ecs
+blood pkg add github:R3DIANCE/blood-ecs@v0.1.2 --name ecs
 ```
 
 ```blood

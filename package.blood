@@ -3,7 +3,12 @@
 /// despawns. Compact, free of host access and allocation-free once warm.
 Package {
     name: "ecs"
-    version: "0.1.1"
+    version: "0.1.2"
     toolchain: "0.0.23"
     caps: []
+    // Benchmarks read a clock. Beside the tests, they stay out of the projects that add this.
+    batches: [
+        Batch { name: "ecs", include: ["*.blood"], exclude: ["*_tests.blood", "*_bench.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood", "*_bench.blood"] }
+    ]
 }

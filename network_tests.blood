@@ -1,0 +1,160 @@
+/// A world on a server and its copy on a client, over `eventemitter.shared`. Handles mean nothing
+/// in another world, so the two agree on numbers of their own.
+namespace ecs
+
+@derive(bind.Pack, eventemitter.shared.Contract)
+priv enum Order {
+    /// Asks for one's own ship to move.
+    Steer { dx: i32 },
+}
+
+@derive(bind.Pack, eventemitter.shared.Contract)
+priv enum News {
+    Appeared { id: u32, x: i32 },
+    @eventemitter.shared.Contract(delivery: .Latest)
+    Moved {
+        @eventemitter.shared.Contract(key: true)
+        id: u32,
+        x: i32,
+    },
+    Gone { id: u32 },
+}
+
+/// The room of all who know the world.
+priv const SPACE: u64 = 1
+
+/// The number of an entity on the network.
+@derive(Copy, Eq)
+priv struct NetId { id: u32 }
+
+@derive(World)
+priv struct Space {
+    entities: Entities = Entities.new(),
+    x: Column<i32> = Column.new(),
+    net: Column<NetId> = Column.new(),
+}
+
+priv struct Host {
+    space: Space = Space {},
+    ships: Map<eventemitter.shared.Peer, Entity> = Map.new(),
+    /// Kept beyond the life of an entity, to tell the others that it is gone.
+    ids: Map<Entity, u32> = Map.new(),
+    last: u32 = 0,
+}
+
+/// Turns what clients want into changes of the world, and tells about those.
+priv fn Host.step(mut h: Host, mut net: eventemitter.shared.Server<Order, News>) {
+    while net.next() is .Some(got) {
+        match got {
+            .Opened { peer, .. } => {
+                // A newcomer hears what is there, and from then on what changes. What waits is part of
+                // what is there, so the others have to hear it first.
+                h.tell(mut net)
+                h.space.x.each { e, x => { let _ = net.send(.One(peer), .Appeared { id: h.space.net.get_or(e, NetId { id: 0 }).id, x }) } }
+                net.join(peer, SPACE)
+                let e = h.space.entities.spawn()
+                h.last += 1
+                h.space.net.insert(e, NetId { id: h.last })
+                h.ids.put(e, h.last)
+                h.space.x.insert(e, 0)
+                h.ships.put(peer, e)
+            },
+            // The server knows whose ship it is. The client does not get to say.
+            .Event { from, event: .Steer { dx }, .. } => {
+                if h.ships.get_cloned(from) is .Some(e) { h.space.x.modify(e) { x => x += dx } }
+            },
+            .Left { peer, .. } => {
+                if h.ships.get_cloned(peer) is .Some(e) { despawn(mut h.space, e) }
+                h.ships.remove(peer)
+            },
+            _ => (),
+        }
+    }
+    h.tell(mut net)
+}
+
+/// Sends what has changed in the world to all who have joined.
+priv fn Host.tell(mut h: Host, mut net: eventemitter.shared.Server<Order, News>) {
+    while h.space.x.next_change() is .Some(change) {
+        let id = h.ids.get_cloned(change.entity) ?? 0
+        let x = h.space.x.get_or(change.entity, 0)
+        match change.what {
+            .Inserted => { net.send(.Room(SPACE), .Appeared { id, x }) },
+            .Changed => { net.send(.Room(SPACE), .Moved { id, x }) },
+            .Removed => {
+                h.ids.remove(change.entity)
+                net.send(.Room(SPACE), .Gone { id })
+            },
+            _ => (),
+        }
+    }
+}
+
+/// A client's copy, and which of its entities stands for which number.
+priv struct Mirror {
+    space: Space = Space {},
+    by_id: Map<u32, Entity> = Map.new(),
+}
+
+priv fn Mirror.step(mut c: Mirror, mut net: eventemitter.shared.Client<Order, News>) {
+    while net.next() is .Some(got) {
+        match got {
+            .Event { event: .Appeared { id, x }, .. } => {
+                let e = c.space.entities.spawn()
+                c.by_id.put(id, e)
+                c.space.x.insert(e, x)
+            },
+            .Event { event: .Moved { id, x }, .. } => {
+                if c.by_id.get_cloned(id) is .Some(e) { c.space.x.modify(e) { v => v = x } }
+            },
+            .Event { event: .Gone { id }, .. } => {
+                if c.by_id.get_cloned(id) is .Some(e) { despawn(mut c.space, e) }
+                c.by_id.remove(id)
+            },
+            _ => (),
+        }
+    }
+}
+
+test "component changes reach the worlds of the clients" {
+    let limits = eventemitter.shared.Limits {}
+    let secret: Vec<u8> = Vec.filled(32, 7)
+    let net: eventemitter.shared.Server<Order, News> = eventemitter.shared.Server.new(limits, secret.view_of())
+    let host = Host {}
+    host.space.x.watch()
+    let ann: eventemitter.shared.Client<Order, News> = eventemitter.shared.Client.new(limits)
+    let bob: eventemitter.shared.Client<Order, News> = eventemitter.shared.Client.new(limits)
+    let a = Mirror {}
+    let b = Mirror {}
+    // The client's own entities come first, so that handles differ from the server's.
+    for _ in 0..5 { b.space.entities.spawn() }
+
+    ann.open(0)
+    bob.open(0)
+    let .Some(to_ann) = net.open(0) else { return }
+    let .Some(to_bob) = net.open(0) else { return }
+    for now in 1u64..30 {
+        if now == 5 { ann.send(.Steer { dx: 3 }) }
+        if now == 6 { bob.send(.Steer { dx: -4 }) }
+        if now == 7 { bob.send(.Steer { dx: -4 }) }
+        eventemitter.shared.carry(mut net, to_ann, mut ann, now)
+        eventemitter.shared.carry(mut net, to_bob, mut bob, now)
+        host.step(mut net)
+        eventemitter.shared.carry(mut net, to_ann, mut ann, now)
+        eventemitter.shared.carry(mut net, to_bob, mut bob, now)
+        a.step(mut ann)
+        b.step(mut bob)
+    }
+    assert host.space.x.len() == 2 && a.space.x.len() == 2 && b.space.x.len() == 2
+    host.space.x.each { e, x => {
+        let id = host.space.net.get_or(e, NetId { id: 0 }).id
+        for c in [a.by_id.get_cloned(id)] { assert c is .Some(there) && a.space.x.get_or(there, 99) == x }
+        for c in [b.by_id.get_cloned(id)] { assert c is .Some(there) && b.space.x.get_or(there, 99) == x && there != e }
+    } }
+    bob.leave()
+    eventemitter.shared.carry(mut net, to_bob, mut bob, 40)
+    host.step(mut net)
+    eventemitter.shared.carry(mut net, to_ann, mut ann, 41)
+    a.step(mut ann)
+    assert host.space.x.len() == 1 && a.space.x.len() == 1 && a.by_id.len() == 1 && a.space.entities.len() == 1
+}

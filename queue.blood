@@ -46,37 +46,35 @@ pub fn Edits.apply<T>(mut q: Edits<T>, mut c: Column<T>, es: Entities) {
 /// Messages from one system to others, readable for one frame.
 ///
 /// Events sent during a frame can be read after the next [[Events.flip]], by any number of
-/// readers and whatever order the systems run in.
+/// readers and whatever order the systems run in. This is an `eventemitter.Frame` that takes part
+/// in [[clear]], [[compact]] and [[memory]].
 pub struct Events<T> {
-    priv incoming: Vec<T>,
-    priv current: Vec<T>,
+    priv frame: eventemitter.Frame<T>,
 }
 
 /// A queue with no events.
 pub fn Events.new<T>() -> Events<T> {
-    Events<T> { incoming: [], current: [] }
+    Events<T> { frame: eventemitter.Frame.new() }
 }
 
 /// Sends `event`, to be read after the next flip.
 @inline
 pub fn Events.send<T>(mut q: Events<T>, move event: T) {
-    q.incoming.push(move event)
+    q.frame.send(move event)
 }
 
 /// Starts a new frame: drops the events that were readable and makes the sent ones readable.
 pub fn Events.flip<T: Storable>(mut q: Events<T>) {
-    q.current.clear()
-    std.mem.swap(mut q.incoming, mut q.current)
+    q.frame.flip()
 }
 
 /// The events readable this frame, oldest first.
 @inline
 pub fn Events.read<T>(q: Events<T>) -> [T] {
-    q.current.view_of()
+    q.frame.read()
 }
 
 /// Drops every event, sent or readable.
 pub fn Events.clear<T>(mut q: Events<T>) {
-    q.incoming.clear()
-    q.current.clear()
+    q.frame.clear()
 }

@@ -4,11 +4,11 @@ An entity component system for [Blood](https://blood-lang.org/). Your world is a
 typed stores, and one derive ties them together.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-ecs@v0.1.2 --name ecs
+blood pkg add github:R3DIANCE/blood-ecs@v0.2.0 --name ecs
 ```
 
 ```blood
-namespace game
+namespace app
 
 @derive(Copy)
 struct Vec2 { x: f32 = 0.0, y: f32 = 0.0 }
@@ -19,6 +19,7 @@ struct Game {
     position: ecs.Column<Vec2> = ecs.Column.new(),
     velocity: ecs.Column<Vec2> = ecs.Column.new(),
     frozen: ecs.Tag = ecs.Tag.new(),
+    on_entity: ecs.Observers<Game> = ecs.Observers.new(),
     score: u64 = 0,
 }
 
@@ -36,13 +37,40 @@ fn movement(mut g: Game, dt: f32) {
         let p = g.position.at(q.a)
         p.x += g.velocity.at(q.b).x * dt
         g.position.put(q.a, p)
-        if p.x > 100.0 {
-            g.score += 1
-            ecs.despawn(mut g, q.entity)
-        }
+        if p.x > 100.0 { ecs.despawn(mut g, q.entity) }
     }
 }
+
+/// Tells the observers what has happened, once a frame.
+fn observe(mut g: Game) {
+    while g.entities.next_change() is .Some(change) {
+        let walk = g.on_entity.walk()
+        while g.on_entity.next(mut walk, change) is .Some(call) { call(mut g, change.entity) }
+    }
+}
+
+fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let g = Game {}
+    g.entities.watch()
+    g.on_entity.on(.Despawned) { mut g, _ => g.score += 1 }
+
+    for i in 0u32..10 { spawn_ball(mut g, i.to_f32() * 10.0) }
+    g.frozen.add(g.entities.at(9))
+    for _ in 0..35 {
+        movement(mut g, 1.0)
+        observe(mut g)
+    }
+    std.sys.Stdio.write_out("${g.score} balls are out, ${g.entities.len()} are left\n")?
+}
 ```
+
+```text
+2 balls are out, 8 are left
+```
+
+It needs no permissions (`caps: []`). Its one dependency is
+[eventemitter](https://github.com/R3DIANCE/blood-eventemitter), which needs none either; `blood pkg add`
+gets it with this package.
 
 ## What is in it
 
@@ -54,6 +82,7 @@ fn movement(mut g: Game, dt: f32) {
 | `Query` | `next`, `next2`, `next3`, `next4`, `next_tagged`, `next_entity` |
 | `Tree` | parents and children, with a walk that visits parents first |
 | `Events<T>` | messages between systems that last one frame |
+| `Observers<W>` | functions to call when entities or components come, change or go |
 | `Edits<T>` | inserts and removals to make later |
 | `World` | the derive behind `despawn`, `despawn_tree`, `sweep`, `clear`, `compact` and `memory` |
 
@@ -93,6 +122,54 @@ seen = g.position.next_tick()
 A row counts as changed when it is written, not when it is read. Columns you do not track pay
 nothing for it.
 
+## Observers
+
+`g.entities.watch()` notes every spawn and despawn from then on, and `g.health.watch()` every insert,
+change and removal in that column. You take the notes out where it suits your frame, for example
+after `sweep`:
+
+```blood
+while g.health.next_change() is .Some(change) {
+    match change.what {
+        .Inserted => show_bar(mut g, change.entity),
+        .Changed => update_bar(mut g, change.entity),
+        .Removed => hide_bar(mut g, change.entity),
+        _ => (),
+    }
+}
+```
+
+If plugins should be able to subscribe, keep `Observers` in the world and call them, as `observe`
+does in the first example. What is subscribed gets the world and the entity:
+`g.on_health.on(.Changed, update_bar)`. `off` ends it.
+
+The rules:
+
+- **Nothing is called in the middle of an insert or a despawn.** A column does not know the world it
+  is in. For something that must happen at once, call it after the `insert`.
+- **Whoever is told may change the world in any way.** What that causes is noted behind what waits
+  already, and the same loop tells about it. So a loop in which each change of a component leads to
+  another change of it never ends. Take only `g.health.changes()` of them if you need that.
+- **In order, but for each store by itself.** You choose which store comes first.
+- **It is the past.** By the time you are told, the entity may be gone. Ask with `get` or `is_alive`.
+  Of a removed component the value is gone, so keep what you have to release somewhere else.
+- **Many writes are one change.** A component that was written several times since the last round is
+  told once. `next_tick` starts a new round for this, too.
+- A `Tag` and a `Tree` cannot be watched.
+
+A watched column costs what a tracked one does, and 16 bytes for each note until you take it. Notes
+that nobody takes pile up. A store that nobody watches notes nothing.
+
+## Over a network
+
+An `Entity` means something only in its own world. Give what you send a number of your own: a
+`Column<NetId>` on the server, and a `Map` from the number to the `Entity` on the client.
+[network_tests.blood](network_tests.blood) does this with
+[eventemitter.shared](https://github.com/R3DIANCE/blood-eventemitter/tree/main/shared): the changes of a
+watched column become events for all clients, and what a client sends changes the world of the
+server. That takes some 80 lines, which depend on your game, so there is no package for it. `ecs`
+itself does not depend on `eventemitter.shared`.
+
 ## Hierarchy
 
 ```blood
@@ -119,21 +196,23 @@ only a few entities have stays small in a world of any size. Storage grows by do
 `ecs.compact(mut g)` gives the spare part back, and `ecs.memory(g)` tells you what a world uses.
 
 Once a world has reached its working size, a frame of queries, spawns, despawns and events does not
-allocate. A test checks that.
+allocate, watched or not. Tests check that.
 
 ## Speed
 
-`blood bench` on a Windows desktop PC:
+On an i7-14700KF:
 
 | | per entity |
 |---|---|
-| position += velocity, 10,000 entities | 1.1 ns |
-| the same, 1,000,000 entities | 1.1 to 1.4 ns |
-| 1,000,000 entities, columns in different orders | 9 to 17 ns |
-| the same after `align` | 1.1 to 1.3 ns |
-| position += velocity for 100 entities in 10,000 | 1.9 ns per match |
-| look up a component by entity | 2.4 ns |
-| spawn with two components, then despawn | 13 ns |
+| position += velocity, 10,000 entities | 1.0 ns |
+| the same, 1,000,000 entities | 1.1 ns |
+| 1,000,000 entities, columns in different orders | 7 to 13 ns |
+| the same after `align` | 1.1 ns |
+| position += velocity for 100 entities in 10,000 | 1.8 ns per match |
+| look up a component by entity | 2.2 ns |
+| spawn with two components, then despawn | 12 ns |
+
+[BENCHMARKS.md](BENCHMARKS.md) has more numbers, and how they were measured.
 
 ## Worlds
 

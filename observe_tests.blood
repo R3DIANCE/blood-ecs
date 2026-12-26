@@ -1,0 +1,278 @@
+/// Tests for watching stores and for [[Observers]].
+namespace ecs
+
+/// A world that observes itself.
+@derive(World)
+priv struct Arcade {
+    entities: Entities = Entities.new(),
+    health: Column<u32> = Column.new(),
+    burning: Column<u32> = Column.new(),
+    on_entity: Observers<Arcade> = Observers.new(),
+    on_health: Observers<Arcade> = Observers.new(),
+    log: str = "",
+}
+
+/// The loop of the documentation, for both watched stores.
+priv fn Arcade.observe(mut a: Arcade) {
+    while a.entities.next_change() is .Some(change) {
+        let walk = a.on_entity.walk()
+        while a.on_entity.next(mut walk, change) is .Some(call) { call(mut a, change.entity) }
+    }
+    while a.health.next_change() is .Some(change) {
+        let walk = a.on_health.walk()
+        while a.on_health.next(mut walk, change) is .Some(call) { call(mut a, change.entity) }
+    }
+}
+
+priv fn drain(mut c: Column<u32>) -> str {
+    let out = ""
+    while c.next_change() is .Some(change) { out.push("${change.what} ${change.entity}, ") }
+    out
+}
+
+test "a store that nobody watches notes nothing" {
+    let a = Arcade {}
+    let e = a.entities.spawn()
+    a.health.insert(e, 1)
+    a.health.track()
+    a.health.next_tick()
+    a.health.insert(e, 2)
+    a.health.update { _, mut v => v += 1 }
+    a.health.remove(e)
+    assert a.health.changes() == 0 && a.entities.changes() == 0 && a.health.next_change() is .None
+    assert a.health.next_tick() == 2
+}
+
+test "spawns and despawns are told in order" {
+    let a = Arcade {}
+    let before = a.entities.spawn()
+    a.entities.watch()
+    let e = a.entities.spawn()
+    despawn(mut a, before)
+    despawn(mut a, e)
+    despawn(mut a, e)
+    assert a.entities.changes() == 3
+    assert a.entities.next_change() == .Some(Change { entity: e, what: .Spawned })
+    assert a.entities.next_change() == .Some(Change { entity: before, what: .Despawned })
+    assert a.entities.next_change() == .Some(Change { entity: e, what: .Despawned })
+    assert a.entities.next_change() is .None
+    a.entities.spawn()
+    a.entities.unwatch()
+    a.entities.spawn()
+    assert a.entities.changes() == 0 && a.entities.next_change() is .None
+}
+
+test "a column tells inserts, changes and removals in order" {
+    let a = Arcade {}
+    let x = a.entities.spawn()
+    let y = a.entities.spawn()
+    a.health.insert(x, 1)
+    a.health.watch()
+    a.health.watch()
+    assert drain(mut a.health) == ""
+    // Written in the tick in which watching began.
+    a.health.insert(x, 2)
+    a.health.insert(y, 1)
+    a.health.modify(y) { v => v = 9 }
+    a.health.put(0, 3)
+    a.health.remove(x)
+    a.health.remove(x)
+    assert drain(mut a.health) == "What.Changed 0v1, What.Inserted 1v1, What.Removed 0v1, "
+    a.health.modify(y) { v => v = 10 }
+    a.health.modify(y) { v => v = 11 }
+    assert drain(mut a.health) == "What.Changed 1v1, "
+    a.health.update { _, mut v => v += 1 }
+    a.health.update { _, mut v => v += 1 }
+    assert drain(mut a.health) == "What.Changed 1v1, "
+    a.health.insert(x, 1)
+    a.health.clear()
+    assert drain(mut a.health) == "What.Inserted 0v1, What.Removed 1v1, What.Removed 0v1, "
+    a.health.insert(x, 1)
+    a.health.unwatch()
+    a.health.insert(y, 1)
+    assert drain(mut a.health) == "" && a.health.len() == 2
+}
+
+test "a component left behind by a dead entity is told as removed" {
+    let a = Arcade {}
+    let old = a.entities.spawn()
+    a.health.watch()
+    a.health.insert(old, 1)
+    // Not `despawn`, so the column has not heard of it.
+    release(mut a.entities, old)
+    let new = a.entities.spawn()
+    a.health.next_tick()
+    a.health.insert(new, 2)
+    // Part of the insert.
+    a.health.modify(new) { v => v = 3 }
+    assert new.index() == old.index()
+    assert drain(mut a.health) == "What.Inserted 0v1, What.Removed 0v1, What.Inserted 0v3, "
+}
+
+test "a round takes one tick, however much there is to tell" {
+    let a = Arcade {}
+    a.health.watch()
+    let tick = a.health.next_tick()
+    for i in 0u32..100 { a.health.insert(a.entities.spawn(), i) }
+    while a.health.next_change() is .Some(_) {}
+    assert a.health.next_tick() == tick + 2
+}
+
+test "observers may change the world, and are told about that too" {
+    let a = Arcade {}
+    a.entities.watch()
+    a.health.watch()
+    a.on_entity.on(.Spawned) { mut a, e => { let _ = a.health.insert(e, 100) } }
+    a.on_entity.on(.Despawned) { mut a, e => {
+        assert !a.entities.is_alive(e) && !a.health.has(e)
+        a.log.push("$e gone; ")
+    } }
+    a.on_health.on(.Changed) { mut a, e => {
+        a.log.push("$e has ${a.health.get_or(e, 0)}; ")
+        if a.health.get_or(e, 0) == 0 {
+            despawn(mut a, e)
+            let _ = a.entities.spawn()
+        }
+    } }
+    let inserted = a.on_health.on(.Inserted) { mut a, e => a.log.push("$e joins with ${a.health.get_or(e, 0)}; ") }
+    a.on_health.on(.Removed) { mut a, e => a.log.push("$e left; ") }
+    assert a.on_health.len() == 3
+
+    let e = a.entities.spawn()
+    a.observe()
+    a.health.modify(e) { v => v = 50 }
+    a.observe()
+    a.health.modify(e) { v => v = 0 }
+    a.observe()
+    assert a.log == "0v1 joins with 100; 0v1 has 50; 0v1 has 0; 0v1 left; "
+    a.log.clear()
+    assert a.on_health.off(inserted) && !a.on_health.off(inserted)
+    a.observe()
+    assert a.log == "0v1 gone; " && a.health.len() == 1
+}
+
+test "a change of a change is told in a later round" {
+    let a = Arcade {}
+    let e = a.entities.spawn()
+    a.health.watch()
+    a.health.insert(e, 0)
+    let told: Vec<u32> = []
+    for _ in 0..4 {
+        let left = a.health.changes()
+        assert left == 1
+        while left > 0 && a.health.next_change() is .Some(change) {
+            left -= 1
+            told.push(a.health.get_or(change.entity, 0))
+            a.health.modify(change.entity) { v => v += 1 }
+            a.health.modify(change.entity) { v => v += 1 }
+        }
+    }
+    assert told == [0, 2, 4, 6]
+}
+
+test "changes alone are enough to keep a copy up to date" (seed: u64) {
+    let state = seed
+    let a = Arcade {}
+    a.entities.watch()
+    a.health.watch()
+    let alive: Map<Entity, bool> = Map.new()
+    let copy: Map<Entity, u32> = Map.new()
+    for step in 0..4000 {
+        disturb(mut a, mut state, step)
+        // Not always to the end.
+        let left = if step % 7 == 0 { dice(mut state, 20) } else { 0 }
+        while left > 0 && a.health.next_change() is .Some(c) {
+            left -= 1
+            follow(mut copy, a.health, c)
+        }
+        if step % 20 != 0 { continue }
+        while a.health.next_change() is .Some(c) { follow(mut copy, a.health, c) }
+        while a.entities.next_change() is .Some(c) {
+            if c.what == .Spawned {
+                assert alive.get_cloned(c.entity) is .None
+                alive.put(c.entity, true)
+            } else {
+                assert alive.get_cloned(c.entity) is .Some(_)
+                alive.remove(c.entity)
+            }
+        }
+        assert copy.len() == a.health.len() && alive.len() == a.entities.len()
+        for e in a.health.owners() { assert copy.get_cloned(e) == .Some(a.health.get_or(e, 0)) }
+        for slot in 0..a.entities.slots() {
+            let e = a.entities.at(slot)
+            assert e.is_none() || alive.get_cloned(e) is .Some(_)
+        }
+    }
+}
+
+/// Does one random thing to the world.
+priv fn disturb(mut a: Arcade, mut state: u64, step: u64) {
+    let e = a.entities.at(dice(mut state, 40))
+    let v = step.to_u32()
+    let op = dice(mut state, if step % 50 == 0 { 15 } else { 10 })
+    if op < 2 { a.entities.spawn() }
+    if op >= 2 && op < 5 && !e.is_none() { a.health.insert(e, v) }
+    if op == 5 || op == 6 { a.health.modify(e) { x => x = v } }
+    if op == 7 { a.health.remove(e) }
+    if op == 8 && a.health.len() > 0 { a.health.put(dice(mut state, a.health.len()), v) }
+    if op == 9 { despawn(mut a, e) }
+    if op == 10 { a.health.sort_by { x, y => x < y } }
+    if op == 11 { compact(mut a) }
+    if op == 12 { a.health.next_tick() }
+    if op == 13 { a.health.update { _, mut x => x += 1 } }
+    if op == 14 && step % 400 == 0 { clear(mut a) }
+}
+
+/// Makes in `copy` the change that `c` tells about.
+priv fn follow(mut copy: Map<Entity, u32>, from: Column<u32>, c: Change) {
+    match c.what {
+        .Removed => { let _ = copy.remove(c.entity) },
+        // Gone again already: its removal is still to come.
+        _ => { let _ = copy.put(c.entity, from.get_or(c.entity, 0)) },
+    }
+}
+
+test "watching does not allocate once warm" {
+    let a = Arcade {}
+    a.entities.watch()
+    a.health.watch()
+    a.on_health.on(.Changed) { mut a, e => { let _ = a.burning.insert(e, 1) } }
+    for _ in 0..500 { a.health.insert(a.entities.spawn(), 1) }
+    let before: u64 = 0
+    for round in 0..40 {
+        if round == 20 { before = std.perf.heap_allocs() }
+        let q = Query.new()
+        while q.next(a.health) { a.health.put(q.a, round.to_u32()) }
+        for i in 0u64..50 { despawn(mut a, a.entities.at(i * 7)) }
+        for _ in 0..50 { a.health.insert(a.entities.spawn(), 1) }
+        a.observe()
+    }
+    assert std.perf.heap_allocs() == before && a.burning.len() == 500
+}
+
+test "memory and compact cover what waits" {
+    let a = Arcade {}
+    a.entities.watch()
+    let bare = memory(a)
+    for _ in 0..100 { a.entities.spawn() }
+    // Four bytes for the slot and 16 for the change.
+    assert memory(a).used - bare.used == 2000
+    while a.entities.next_change() is .Some(_) {}
+    compact(mut a)
+    assert memory(a).used == 400 && memory(a).reserved < 600
+
+    a.health.watch()
+    for i in 0u64..100 { a.health.insert(a.entities.at(i), 1) }
+    let full = memory(a.health)
+    while a.health.next_change() is .Some(_) {}
+    assert full.used - memory(a.health).used == 1600
+    a.health.compact()
+    assert memory(a.health).reserved < full.reserved - 1600
+}
+
+/// Small deterministic random numbers.
+@overflow(wrap)
+priv fn dice(mut state: u64, sides: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % sides
+}

@@ -402,6 +402,20 @@ test "events last one frame" {
     assert g.hits.read().len() == 0
 }
 
+test "events count as memory, and go with clear and compact" {
+    let q: Events<u64> = Events.new()
+    for i in 0u64..100 { q.send(i) }
+    q.flip()
+    for i in 0u64..50 { q.send(i) }
+    assert memory(q).used == 1200 && memory(q).reserved >= 1200
+    clear(mut q)
+    assert memory(q).used == 0 && memory(q).reserved >= 1200 && q.read().len() == 0
+    q.flip()
+    assert q.read().len() == 0
+    compact(mut q)
+    assert memory(q).reserved == 0
+}
+
 test "clear keeps the memory and compact gives it back" {
     let g = crowd(1000)
     let old = g.entities.at(5)

@@ -65,11 +65,13 @@ pub struct Column<T> {
     priv stamps: Vec<u32>,
     /// The current tick, or 0 while changes are not tracked.
     priv tick: u32,
+    /// What [[Column.next_change]] has to tell. Only a tracked column has any.
+    priv log: Log,
 }
 
 /// A column with no rows. Nothing is allocated until the first insert.
 pub fn Column.new<T>() -> Column<T> {
-    Column<T> { index: Index.new(), owners: [], values: [], stamps: [], tick: 0 }
+    Column<T> { index: Index.new(), owners: [], values: [], stamps: [], tick: 0, log: log_new() }
 }
 
 /// A column with room for `n` rows.
@@ -147,17 +149,32 @@ pub fn Column.insert<T>(mut c: Column<T>, e: Entity, move value: T) -> bool {
     assert !e.is_none()
     let at = index_get(c.index, e.index())
     if at != 0 {
-        let fresh = c.owners[at - 1] != e
+        let old = c.owners[at - 1]
         c.owners[at - 1] = e
         c.values[at - 1] = move value
-        c.stamp(at - 1)
-        return fresh
+        if old == e {
+            c.stamp(at - 1)
+        } else if c.tick != 0 {
+            c.stamps[at - 1] = c.tick
+            if c.log.on {
+                log_add(mut c.log, old, .Removed)
+                log_add(mut c.log, e, .Inserted)
+            }
+        }
+        return old != e
     }
     c.owners.push(e)
     c.values.push(move value)
-    if c.tick != 0 { c.stamps.push(c.tick) }
+    if c.tick != 0 { stamp_new(mut c, e) }
     c.index.set(e.index(), c.owners.len())
     true
+}
+
+/// The part of [[Column.insert]] for a new row of a tracked column.
+@cold
+priv fn stamp_new<T>(mut c: Column<T>, e: Entity) {
+    c.stamps.push(c.tick)
+    if c.log.on { log_add(mut c.log, e, .Inserted) }
 }
 
 /// Changes the component of `e` in place. Returns `false`, without calling `f`, when it has none.
@@ -165,7 +182,7 @@ pub fn Column.modify<T: Storable>(mut c: Column<T>, e: Entity, f: |mut T| -> () 
     let at = row_of(c, e)
     if at != 0 {
         let row = at - 1
-        if c.tick != 0 { c.stamps[row] = c.tick }
+        c.stamp(row)
         f(mut c.values[row])?
     }
     at != 0
@@ -183,11 +200,18 @@ pub fn Column.take<T>(mut c: Column<T>, e: Entity) -> Option<T> {
         c.owners[row] = moved
         c.index.set(moved.index(), at)
         c.values.swap(row, last)
-        if c.tick != 0 { c.stamps[row] = c.stamps[last] }
     }
     c.owners.truncate(last)
-    c.stamps.truncate(last)
+    if c.tick != 0 { untrack_row(mut c, row, last, e) }
     c.values.try_pop()
+}
+
+/// The part of [[Column.take]] for tracked columns.
+@cold
+priv fn untrack_row<T>(mut c: Column<T>, row: u64, last: u64, e: Entity) {
+    c.stamps[row] = c.stamps[last]
+    c.stamps.truncate(last)
+    if c.log.on { log_add(mut c.log, e, .Removed) }
 }
 
 /// Removes the component of `e`. Returns whether it had one.
@@ -353,19 +377,28 @@ pub fn Column.changed<T>(c: Column<T>, row: u64, since: u32) -> bool {
 
 @inline
 priv fn Column.stamp<T>(mut c: Column<T>, row: u64) {
-    if c.tick != 0 { c.stamps[row] = c.tick }
+    if c.tick != 0 {
+        if c.log.on && c.stamps[row] != c.tick { log_add(mut c.log, c.owners[row], .Changed) }
+        c.stamps[row] = c.tick
+    }
 }
 
 @inline
 priv fn Column.stamp_all<T>(mut c: Column<T>) {
     if c.tick != 0 {
         let tick = c.tick
+        if c.log.on {
+            for i in 0..c.owners.len() { c.stamp(i) }
+        }
         for stamp in mut c.stamps { stamp = tick }
     }
 }
 
 /// Removes every row and keeps the storage.
 pub fn Column.clear<T>(mut c: Column<T>) {
+    if c.log.on {
+        for e in c.owners { log_add(mut c.log, e, .Removed) }
+    }
     c.index.clear()
     c.owners.clear()
     c.values.clear()
@@ -377,6 +410,7 @@ pub fn Column.compact<T>(mut c: Column<T>) {
     fit(mut c.owners)
     fit(mut c.values)
     fit(mut c.stamps)
+    fit(mut c.log.items)
     c.index = Index.new()
     c.reindex()
     fit(mut c.index.directory)

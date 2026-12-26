@@ -74,22 +74,23 @@ pub struct Entities {
     priv free: Vec<u32>,
     priv doomed: Vec<Entity>,
     priv alive: u64,
+    priv log: Log,
 }
 
 /// An allocator with no entities. Nothing is allocated until the first spawn.
 pub fn Entities.new() -> Entities {
-    Entities { generations: [], free: [], doomed: [], alive: 0 }
+    Entities { generations: [], free: [], doomed: [], alive: 0, log: log_new() }
 }
 
 /// An allocator with room for `n` entities, so the first `n` spawns do not allocate.
 pub fn Entities.with_capacity(n: u64) -> Entities {
-    Entities { generations: Vec.with_capacity(n), free: [], doomed: [], alive: 0 }
+    Entities { generations: Vec.with_capacity(n), free: [], doomed: [], alive: 0, log: log_new() }
 }
 
 /// Creates an entity. It has no components yet.
 pub fn Entities.spawn(mut es: Entities) -> Entity {
     es.alive += 1
-    match es.free.try_pop() {
+    let e = match es.free.try_pop() {
         .Some(slot) => {
             let generation = es.generations[slot.to_u64()] + 1
             es.generations[slot.to_u64()] = generation
@@ -102,6 +103,8 @@ pub fn Entities.spawn(mut es: Entities) -> Entity {
             entity(n, 1)
         },
     }
+    if es.log.on { log_far(mut es.log, e, .Spawned) }
+    e
 }
 
 /// Whether `e` has been spawned and not despawned since.
@@ -167,4 +170,5 @@ priv fn release(mut es: Entities, e: Entity) {
     let last = generation == std.u32.MAX
     es.generations[e.index()] = if last { 0 } else { generation + 1 }
     if !last { es.free.push(e.index().to_u32()) }
+    if es.log.on { log_far(mut es.log, e, .Despawned) }
 }

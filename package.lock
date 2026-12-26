@@ -1,0 +1,34 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blood_core"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:f6963d9cbac2ed9c37d7cce067b1b6ec898b30438de9f182a01166e587a72159"
+      path: "pkg/core"
+      test_only: true
+    }
+    LockedDep {
+      name: "eventemitter"
+      url: "https://github.com/R3DIANCE/blood-eventemitter.git"
+      version: "0.2.1"
+      ref: "refs/tags/v0.2.1"
+      commit: "b4bc84c450a857efe502cdc213e5c3f66e23703a"
+      hash: "blake3:8ae6344cfbe93e7a700620de711db5ba5c472b47ca0035572f5e0884c157aef5"
+      path: "eventemitter"
+    }
+    LockedDep {
+      name: "eventemitter.shared"
+      url: "https://github.com/R3DIANCE/blood-eventemitter.git"
+      version: "0.2.1"
+      ref: "refs/tags/v0.2.1"
+      commit: "b4bc84c450a857efe502cdc213e5c3f66e23703a"
+      hash: "blake3:0df847dc91360e8580d9b2a24d57b21450bc743ba146a7cbca47310086b9f342"
+      path: "shared"
+      deps: ["blood_core"]
+      test_only: true
+    }
+  ]
+}

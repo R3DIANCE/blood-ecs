@@ -167,11 +167,13 @@ impl World for Entities {
         fit(mut w.generations)
         fit(mut w.free)
         fit(mut w.doomed)
+        fit(mut w.log.items)
     }
     fn measure(w: Self, mut m: Memory) {
         m.add(w.generations)
         m.add(w.free)
         m.add(w.doomed)
+        m.add(w.log.items)
     }
 }
 
@@ -188,6 +190,7 @@ impl<T> World for Column<T> {
         m.add(w.owners)
         m.add(w.values)
         m.add(w.stamps)
+        m.add(w.log.items)
     }
 }
 
@@ -240,12 +243,12 @@ impl<T> World for Events<T> {
     fn dependents(_w: Self, _e: Entity, mut _out: Vec<Entity>) {}
     fn reset(mut w: Self) { w.clear() }
     fn trim(mut w: Self) {
-        fit(mut w.incoming)
-        fit(mut w.current)
+        eventemitter.compact(mut w.frame)
     }
     fn measure(w: Self, mut m: Memory) {
-        m.add(w.incoming)
-        m.add(w.current)
+        let s = eventemitter.stats(w.frame)
+        m.used += (s.waiting + w.read().len()) * std.mem.size_of<T>()
+        m.reserved += s.bytes
     }
 }
 

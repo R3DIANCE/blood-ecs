@@ -20,15 +20,21 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
+      - run: blood test --release
       # The package as other projects get it: added as a dependency, where stricter rules apply.
-      - name: Check a project that adds this commit
+      - name: Check a project that adds this commit, and run the program of the README in it
         if: github.event_name == 'push'
         run: |
           mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
           printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > package.blood
-          printf 'fn main() {}\n' > main.blood
+          printf 'namespace app\nfn main() {}\n' > main.blood
           blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --name ecs
           grep -q "$GITHUB_SHA" package.blood
+          # What ecs needs has to come with it, and what only its tests need has not.
+          grep -q 'name: "eventemitter"' package.lock
+          if grep -q 'eventemitter.shared' package.lock; then exit 1; fi
+          sh "$GITHUB_WORKSPACE/.github/readme.sh" "$GITHUB_WORKSPACE/README.md"
           blood check

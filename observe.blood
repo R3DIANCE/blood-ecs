@@ -1,0 +1,171 @@
+/// Observers: what happened to entities and components, in order, at a point you choose.
+///
+/// A store reports nothing until [[Column.watch]] or [[Entities.watch]]. From then on it keeps a
+/// list of what happens to it, and you go through that list where it suits your frame. Nothing is
+/// called in the middle of an insert or a despawn, so whoever is told may change the world freely.
+namespace ecs
+
+/// What happened to an entity.
+@derive(Copy, Eq, Show)
+pub enum What {
+    /// It was spawned.
+    Spawned,
+    /// It was despawned. The handle is dead by the time you read this.
+    Despawned,
+    /// It got the component.
+    Inserted,
+    /// Its component was written: by `insert` over an old value, `put`, `modify` or `update`.
+    Changed,
+    /// It lost the component, also because it was despawned. The value is gone.
+    Removed,
+}
+
+/// One thing that happened, from [[Column.next_change]] or [[Entities.next_change]].
+@derive(Copy, Eq, Show)
+pub struct Change {
+    entity: Entity,
+    what: What,
+}
+
+/// What a watched store has to tell, oldest first.
+priv struct Log {
+    priv items: Vec<Change>,
+    /// The first one not told yet.
+    priv head: u64,
+    /// Those before this were noted in an earlier tick than the current one.
+    priv until: u64,
+    priv on: bool,
+}
+
+priv fn log_new() -> Log { Log { items: [], head: 0, until: 0, on: false } }
+
+@inline
+priv fn log_len(l: Log) -> u64 { l.items.len() - l.head }
+
+@inline
+priv fn log_add(mut l: Log, entity: Entity, what: What) { l.items.push(Change { entity, what }) }
+
+/// The same, kept apart so that spawning in a world that nobody watches stays as fast as it was.
+@cold
+priv fn log_far(mut l: Log, entity: Entity, what: What) { log_add(mut l, entity, what) }
+
+priv fn log_clear(mut l: Log) {
+    l.items.clear()
+    l.head = 0
+    l.until = 0
+}
+
+@inline
+priv fn log_take(mut l: Log) -> Option<Change> {
+    if l.head == l.items.len() {
+        if l.head != 0 { log_clear(mut l) }
+        return .None
+    }
+    l.head += 1
+    .Some(l.items[l.head - 1])
+}
+
+/// Notes every spawn and despawn from now on, for [[Entities.next_change]].
+pub fn Entities.watch(mut es: Entities) { es.log.on = true }
+
+/// Stops noting spawns and despawns, and drops those nobody has asked for.
+pub fn Entities.unwatch(mut es: Entities) {
+    es.log.on = false
+    log_clear(mut es.log)
+}
+
+/// The number of spawns and despawns that wait for [[Entities.next_change]].
+@inline
+pub fn Entities.changes(es: Entities) -> u64 { log_len(es.log) }
+
+/// The next spawn or despawn since [[Entities.watch]], oldest first, or `.None` when there are no
+/// more. An entity that came and went in the meantime gives both.
+@inline
+pub fn Entities.next_change(mut es: Entities) -> Option<Change> { log_take(mut es.log) }
+
+/// Notes every insert, change and removal from now on, for [[Column.next_change]]. Rows already
+/// there are not reported. It turns on [[Column.track]], so it costs 4 bytes a row, and 16 for
+/// each change until it is told.
+pub fn Column.watch<T>(mut c: Column<T>) {
+    c.track()
+    // What was written earlier in this tick was not noted, so a new one has to begin.
+    c.tick += 1
+    c.log.on = true
+}
+
+/// Stops noting changes and drops those nobody has asked for. The column stays tracked.
+pub fn Column.unwatch<T>(mut c: Column<T>) {
+    c.log.on = false
+    log_clear(mut c.log)
+}
+
+/// The number of changes that wait for [[Column.next_change]].
+@inline
+pub fn Column.changes<T>(c: Column<T>) -> u64 { log_len(c.log) }
+
+/// The next insert, change or removal since [[Column.watch]], oldest first, or `.None` when there
+/// are no more.
+///
+/// Writes to a component that was inserted or changed since the last round are one change, not
+/// many, unless [[Column.next_tick]]
+/// was called in between: read the current value with [[Column.get]]. What you change between two calls comes
+/// after what waits already, so a loop to the end also tells about that. A loop that answers each
+/// change of a component with another change of it never ends; go through [[Column.changes]] of
+/// them if you need that.
+pub fn Column.next_change<T>(mut c: Column<T>) -> Option<Change> {
+    if c.log.head == c.log.until && log_len(c.log) != 0 {
+        // From here on a write to a row that is about to be told counts again.
+        c.log.until = c.log.items.len()
+        c.tick += 1
+    }
+    log_take(mut c.log)
+}
+
+/// Functions to call for what happens to one store, for a world of type `W`.
+///
+/// Keep it in the world, next to the store, and call its observers with this loop:
+///
+///     while g.health.next_change() is .Some(change) {
+///         let walk = g.on_health.walk()
+///         while g.on_health.next(mut walk, change) is .Some(call) { call(mut g, change.entity) }
+///     }
+///
+/// It is an `eventemitter.Emitter`: observers may subscribe, unsubscribe and change the world while
+/// they are called.
+pub struct Observers<W> {
+    priv list: eventemitter.Emitter<Observer<W>>,
+}
+
+@derive(Copy)
+priv struct Observer<W> {
+    what: What,
+    call: fn(mut W, Entity) -> (),
+}
+
+/// Nobody observes yet.
+pub fn Observers.new<W>() -> Observers<W> { Observers { list: eventemitter.Emitter.new() } }
+
+/// Calls `call` for every change of the kind `what`. Returns the handle for [[Observers.off]].
+pub fn Observers.on<W>(mut o: Observers<W>, what: What, call: fn(mut W, Entity) -> ()) -> eventemitter.Listener {
+    o.list.add(Observer { what, call })
+}
+
+/// Stops calling an observer. Returns `false` when that was so already.
+pub fn Observers.off<W>(mut o: Observers<W>, l: eventemitter.Listener) -> bool { o.list.off(l) }
+
+/// The number of observers.
+@inline
+pub fn Observers.len<W>(o: Observers<W>) -> u64 { o.list.len() }
+
+/// Starts to go through the observers for one change.
+@inline
+pub fn Observers.walk<W>(o: Observers<W>) -> eventemitter.Walk { o.list.walk() }
+
+/// The next observer that wants `change`, in the order they subscribed.
+@inline
+pub fn Observers.next<W>(mut o: Observers<W>, mut walk: eventemitter.Walk, change: Change) -> Option<fn(mut W, Entity) -> ()> {
+    match o.list.next_where(mut walk, { l => l.what == change.what }) {
+        .Some(l) => .Some(l.call),
+        .None => .None,
+    }
+}

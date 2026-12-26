@@ -3,7 +3,7 @@
 /// deferred despawns. Compact, free of host access and allocation-free once warm.
 Package {
     name: "ecs"
-    version: "0.2.0"
+    version: "0.2.1"
     toolchain: "0.0.23"
     caps: []
     // Benchmarks read a clock. Beside the tests, they stay out of the projects that add this.
@@ -11,6 +11,6 @@ Package {
         Batch { name: "ecs", include: ["*.blood"], exclude: ["*_tests.blood", "*_bench.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood", "*_bench.blood"] }
     ]
-    deps: [Dep { name: "eventemitter", source: .Git { url: "https://github.com/R3DIANCE/blood-eventemitter.git", tag: "v0.2.1", path: "eventemitter" } }]
-    test_deps: [Dep { name: "eventemitter.shared", source: .Git { url: "https://github.com/R3DIANCE/blood-eventemitter.git", tag: "v0.2.1", path: "shared" } }]
+    deps: [Dep { name: "eventemitter", source: .Git { url: "https://github.com/R3DIANCE/blood-eventemitter.git", tag: "v0.3.0", path: "eventemitter" } }]
+    test_deps: [Dep { name: "eventemitter.shared", source: .Git { url: "https://github.com/R3DIANCE/blood-eventemitter.git", tag: "v0.3.0", path: "shared" } }]
 }

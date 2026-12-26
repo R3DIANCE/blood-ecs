@@ -13,19 +13,19 @@ Lock {
     LockedDep {
       name: "eventemitter"
       url: "https://github.com/R3DIANCE/blood-eventemitter.git"
-      version: "0.2.1"
-      ref: "refs/tags/v0.2.1"
-      commit: "b4bc84c450a857efe502cdc213e5c3f66e23703a"
-      hash: "blake3:8ae6344cfbe93e7a700620de711db5ba5c472b47ca0035572f5e0884c157aef5"
+      version: "0.3.0"
+      ref: "refs/tags/v0.3.0"
+      commit: "c27a099137a2a5d9fc6b245dfd5ef5e8ee96e170"
+      hash: "blake3:d03af58ccd392af6164614b0f83e5354229d455180f9124dbcec07486726ccb5"
       path: "eventemitter"
     }
     LockedDep {
       name: "eventemitter.shared"
       url: "https://github.com/R3DIANCE/blood-eventemitter.git"
-      version: "0.2.1"
-      ref: "refs/tags/v0.2.1"
-      commit: "b4bc84c450a857efe502cdc213e5c3f66e23703a"
-      hash: "blake3:0df847dc91360e8580d9b2a24d57b21450bc743ba146a7cbca47310086b9f342"
+      version: "0.3.0"
+      ref: "refs/tags/v0.3.0"
+      commit: "c27a099137a2a5d9fc6b245dfd5ef5e8ee96e170"
+      hash: "blake3:d5105af13b77c1b8190a04aec0eaf8e79a86bc0391989c9253202716a07cc2df"
       path: "shared"
       deps: ["blood_core"]
       test_only: true

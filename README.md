@@ -4,7 +4,7 @@ An entity component system for [Blood](https://blood-lang.org/). Your world is a
 typed stores, and one derive ties them together.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-ecs@v0.2.0 --name ecs
+blood pkg add github:R3DIANCE/blood-ecs@v0.2.1 --name ecs
 ```
 
 ```blood
@@ -70,7 +70,8 @@ fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 It needs no permissions (`caps: []`). Its one dependency is
 [eventemitter](https://github.com/R3DIANCE/blood-eventemitter), which needs none either; `blood pkg add`
-gets it with this package.
+gets it with this package. If you use `eventemitter` yourself, take v0.3.0, because Blood allows only one
+version of it in a project.
 
 ## What is in it
 
